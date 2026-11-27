@@ -260,6 +260,10 @@ object FilterUpdater {
         var visibleDone = 0
         val visibleFailed = mutableListOf<String>()
         var lastDone = t0
+        // Lists of every kind checked so far, and whether the DNS rules are being built: the last
+        // list in during that build turns the strip to "Applying DNS rules" (under [shown]).
+        var allDone = 0
+        var dnsBuilding = false
         val shown = Any()
         val limits = Limits()
         var dnsCompiled = false
@@ -274,10 +278,14 @@ object FilterUpdater {
                     checkOne(store, l, meta.lists[l.id], limits, now).also {
                         synchronized(shown) {
                             lastDone = android.os.SystemClock.elapsedRealtime()
+                            allDone++
                             if (isVisible(l)) {
                                 visibleDone++
                                 if (it.fetch is Fetch.Failed || it.fetch is Fetch.Shrunk || it.inc?.error != null) visibleFailed += l.name
                                 progress(FilterJobs.Progress(UpdatePhase.CHECKING, visibleDone, visibleTotal, withPages = web, failed = visibleFailed.toList()))
+                            }
+                            if (allDone == total && dnsBuilding) {
+                                progress(FilterJobs.Progress(UpdatePhase.APPLYING_DNS, visibleDone, visibleTotal, withPages = web, failed = visibleFailed.toList()))
                             }
                         }
                     }
@@ -287,9 +295,11 @@ object FilterUpdater {
             val webJobs = start(dueWeb)
             val dnsChecked = dnsJobs.awaitAll()
             // The DNS table is compiled while page lists may still be downloading; the strip says
-            // "Applying DNS rules" only once nothing is left to check, so its count stays true.
+            // "Applying DNS rules" only once nothing is left to check (now, or when the last list
+            // comes in during the build), so its count stays true.
             synchronized(shown) {
-                if (webJobs.all { it.isCompleted }) {
+                dnsBuilding = true
+                if (allDone == total) {
                     progress(FilterJobs.Progress(UpdatePhase.APPLYING_DNS, visibleDone, visibleTotal, withPages = web, failed = visibleFailed.toList()))
                 }
             }
@@ -304,6 +314,7 @@ object FilterUpdater {
                 dnsCompiled = compileDns(current)
                 dnsMs = android.os.SystemClock.elapsedRealtime() - t
             }
+            synchronized(shown) { dnsBuilding = false }
             dnsReady = android.os.SystemClock.elapsedRealtime() - t0
             onDns(dnsCompiled)
             val webChecked = webJobs.awaitAll()

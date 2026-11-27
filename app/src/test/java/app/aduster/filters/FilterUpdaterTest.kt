@@ -843,6 +843,63 @@ class FilterUpdaterTest {
         }
     }
 
+    /**
+     * The last list checked while the DNS rules are still being built: the strip says "Applying
+     * DNS rules" from then on, not "Checking lists: N of N" as if the update had stopped.
+     */
+    @Test
+    fun theStripSaysDnsRulesWhenTheLastListIsInDuringTheirBuild() {
+        val webGate = java.util.concurrent.CountDownLatch(1)
+        val allChecked = java.util.concurrent.CountDownLatch(1)
+        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        server.executor = java.util.concurrent.Executors.newFixedThreadPool(4)
+        server.createContext("/") { ex ->
+            try {
+                val page = ex.requestURI.path == "/w.txt"
+                if (page) webGate.await(10, java.util.concurrent.TimeUnit.SECONDS)
+                val b = (if (page) "##.ad" else "||ads.test^").toByteArray()
+                ex.sendResponseHeaders(200, b.size.toLong())
+                ex.responseBody.use { it.write(b) }
+            } finally {
+                ex.close()
+            }
+        }
+        server.start()
+        val tmp = Files.createTempDirectory("aduster-dns-label").toFile()
+        try {
+            val store = FilterStore(tmp)
+            val base = "http://127.0.0.1:${server.address.port}"
+            val d = FilterList("custom-00000001", "DNS", "$base/d.txt", false, Group.CUSTOM, true, "")
+            val w = FilterList("custom-00000002", "Web", "$base/w.txt", true, Group.CUSTOM, true, "")
+            val settings = app.aduster.settings.Settings(httpsFiltering = true, userRules = "")
+            val phases = java.util.Collections.synchronizedList(mutableListOf<UpdatePhase>())
+            FilterUpdater.updateStore(
+                store = store,
+                readSettings = { settings },
+                check = FilterUpdater.Check.ALL,
+                webWanted = { it.httpsFiltering },
+                // The DNS build lets the page list through and lasts until it is checked.
+                compileDns = {
+                    webGate.countDown()
+                    allChecked.await(10, java.util.concurrent.TimeUnit.SECONDS)
+                    true
+                },
+                compileWeb = { false },
+                dnsListsOf = { listOf(d) },
+                webListsOf = { listOf(w) },
+                progress = {
+                    phases += it.phase
+                    if (it.phase == UpdatePhase.CHECKING && it.done == 2) allChecked.countDown()
+                },
+            )
+            assertEquals(listOf(UpdatePhase.CHECKING, UpdatePhase.APPLYING_DNS, UpdatePhase.BUILDING_PAGES), phases.distinct())
+        } finally {
+            webGate.countDown()
+            server.stop(0)
+            tmp.deleteRecursively()
+        }
+    }
+
     /** A list whose `!#include` part cannot be downloaded counts as failed and unreachable, so "Update now" tries it again. */
     @Test
     fun aFailedIncludePartIsRetried() {
