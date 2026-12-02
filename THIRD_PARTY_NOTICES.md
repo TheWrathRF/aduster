@@ -50,7 +50,7 @@ Settings › About › Open-source licences.
 | once_cell | 1.21.4 | Apache-2.0 |
 | parking_lot | 0.12.5 | Apache-2.0 |
 | parking_lot_core | 0.9.12 | Apache-2.0 |
-| pin-project-lite | 0.2.17 | Apache-2.0 |
+| pin-project-lite | 0.2.19 | Apache-2.0 |
 | proc-macro2 | 1.0.107 | Apache-2.0 |
 | psl | 2.1.248 | Apache-2.0 |
 | psl-types | 2.0.11 | Apache-2.0 |
