@@ -67,7 +67,7 @@ Settings › About › Open-source licences.
 | serde | 1.0.229 | Apache-2.0 |
 | serde_core | 1.0.229 | Apache-2.0 |
 | serde_derive | 1.0.229 | Apache-2.0 |
-| serde_json | 1.0.151 | Apache-2.0 |
+| serde_json | 1.0.157 | Apache-2.0 |
 | slab | 0.4.12 | MIT |
 | smallvec | 1.16.1 | Apache-2.0 |
 | socket2 | 0.6.5 | Apache-2.0 |
