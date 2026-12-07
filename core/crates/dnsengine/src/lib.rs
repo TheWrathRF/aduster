@@ -185,10 +185,10 @@ pub struct Shared {
     net_announced: Mutex<String>,
     /// The network's own search domains (DHCP): names under them are local by definition.
     pub search_domains: ArcSwap<Vec<String>>,
-    /// Names whose upstream answer had a public address, with the network generation and the
-    /// boot-clock ms it came on (the rebinding guard: a name that turns local shortly after on
-    /// the same network is an attack, not split DNS).
-    public_seen: Mutex<LruCache<Box<str>, (u64, u64)>>,
+    /// Names whose upstream answer had a public address on the current network (the rebinding
+    /// guard: a name that turns local shortly after on the same network is an attack, not split
+    /// DNS). Stored in a two-window Bloom filter so wildcard subdomain floods cannot evict entries.
+    public_seen: Mutex<PublicSeen>,
     /// In-flight lookups of the proxy path, so parallel connections to one new name share a
     /// single upstream query.
     pub(crate) lookups: Mutex<std::collections::HashMap<cache::Key, Waiters>>,
@@ -222,6 +222,86 @@ struct Episode {
 const PERSIST_EVERY_SECS: u64 = 15 * 60;
 /// How long a public answer for a name counts for the rebinding guard.
 const PUBLIC_SEEN_MS: u64 = 10 * 60 * 1000;
+const PUBLIC_SEEN_WORDS: usize = 2048;
+const PUBLIC_SEEN_BITS: usize = PUBLIC_SEEN_WORDS * 64;
+
+/// Fixed-size two-window Bloom filter (32 KiB) of hostnames that resolved to a public address on
+/// the current network. Immune to LRU eviction by subdomain floods and cleared on network change.
+struct PublicSeen {
+    net_gen: u64,
+    bucket: u64,
+    cur: Box<[u64; PUBLIC_SEEN_WORDS]>,
+    prev: Box<[u64; PUBLIC_SEEN_WORDS]>,
+    h1: std::collections::hash_map::RandomState,
+    h2: std::collections::hash_map::RandomState,
+}
+
+impl PublicSeen {
+    fn new() -> Self {
+        Self {
+            net_gen: 0,
+            bucket: 0,
+            cur: vec![0u64; PUBLIC_SEEN_WORDS].into_boxed_slice().try_into().unwrap(),
+            prev: vec![0u64; PUBLIC_SEEN_WORDS].into_boxed_slice().try_into().unwrap(),
+            h1: std::collections::hash_map::RandomState::new(),
+            h2: std::collections::hash_map::RandomState::new(),
+        }
+    }
+
+    fn hashes(&self, name: &str) -> (usize, usize) {
+        use std::hash::BuildHasher;
+        (self.h1.hash_one(name) as usize, self.h2.hash_one(name) as usize | 1)
+    }
+
+    fn set(bits: &mut [u64; PUBLIC_SEEN_WORDS], h1: usize, h2: usize) {
+        for i in 0..5usize {
+            let idx = h1.wrapping_add(i.wrapping_mul(h2)) & (PUBLIC_SEEN_BITS - 1);
+            bits[idx >> 6] |= 1u64 << (idx & 63);
+        }
+    }
+
+    fn has(bits: &[u64; PUBLIC_SEEN_WORDS], h1: usize, h2: usize) -> bool {
+        (0..5usize).all(|i| {
+            let idx = h1.wrapping_add(i.wrapping_mul(h2)) & (PUBLIC_SEEN_BITS - 1);
+            (bits[idx >> 6] & (1u64 << (idx & 63))) != 0
+        })
+    }
+
+    fn insert(&mut self, name: &str, net_gen: u64, now_ms: u64) {
+        let bucket = now_ms / PUBLIC_SEEN_MS;
+        if self.net_gen != net_gen {
+            self.cur.fill(0);
+            self.prev.fill(0);
+            self.net_gen = net_gen;
+            self.bucket = bucket;
+        } else if bucket == self.bucket.saturating_add(1) {
+            std::mem::swap(&mut self.cur, &mut self.prev);
+            self.cur.fill(0);
+            self.bucket = bucket;
+        } else if bucket > self.bucket {
+            self.cur.fill(0);
+            self.prev.fill(0);
+            self.bucket = bucket;
+        }
+        let (h1, h2) = self.hashes(name);
+        Self::set(&mut self.cur, h1, h2);
+    }
+
+    fn contains(&self, name: &str, net_gen: u64, now_ms: u64) -> bool {
+        if self.net_gen != net_gen {
+            return false;
+        }
+        let bucket = now_ms / PUBLIC_SEEN_MS;
+        let (h1, h2) = self.hashes(name);
+        if bucket == self.bucket {
+            Self::has(&self.cur, h1, h2) || Self::has(&self.prev, h1, h2)
+        } else if bucket == self.bucket.saturating_add(1) {
+            Self::has(&self.cur, h1, h2)
+        } else {
+            false
+        }
+    }
+}
 
 pub fn now_ms() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
@@ -260,7 +340,7 @@ impl Shared {
             net_label: Mutex::new(String::new()),
             net_announced: Mutex::new(String::new()),
             search_domains: ArcSwap::from_pointee(Vec::new()),
-            public_seen: Mutex::new(LruCache::new(NonZeroUsize::new(512).unwrap())),
+            public_seen: Mutex::new(PublicSeen::new()),
             lookups: Mutex::new(std::collections::HashMap::new()),
             log_seen: Mutex::new(LruCache::new(NonZeroUsize::new(512).unwrap())),
             resume_logged: AtomicBool::new(false),
@@ -420,14 +500,14 @@ impl Shared {
     pub(crate) fn note_answer(&self, name: &str, info: &dns::ResponseInfo) {
         if info.addrs.iter().any(|ip| !cache::is_local(ip) && !ip.is_unspecified() && !ip.is_multicast()) {
             let g = self.net_generation.load(Ordering::Acquire);
-            self.public_seen.lock().put(name.into(), (g, clock::boot_ms()));
+            self.public_seen.lock().insert(name, g, clock::boot_ms());
         }
     }
 
     /// True if `name` resolved to a public address on this network within the last 10 minutes.
     pub fn saw_public_recently(&self, name: &str) -> bool {
         let g = self.net_generation.load(Ordering::Acquire);
-        self.public_seen.lock().peek(name).is_some_and(|&(seen_on, t)| seen_on == g && clock::since_ms(t) < PUBLIC_SEEN_MS)
+        self.public_seen.lock().contains(name, g, clock::boot_ms())
     }
 
     /// The underlying network (`handle`, 0 if none) or its resolvers or address families changed.
@@ -881,6 +961,26 @@ impl Shared {
         serde_json::json!({"counts": h.counts_json(), "events": h.recent(max)})
     }
 
+    /// [`Shared::health_json`] for an exported report: scrubs the current custom encrypted DNS
+    /// hostname from event details as defense-in-depth alongside upstream error redaction.
+    pub fn report_health_json(&self, max: usize) -> serde_json::Value {
+        let mut v = self.health_json(max);
+        let described = self.upstream.load().describe();
+        if let Some((_, host)) = described.split_once(' ')
+            && let Some(events) = v["events"].as_array_mut()
+        {
+            for ev in events {
+                if let Some(detail) = ev.get("detail").and_then(|d| d.as_str()) {
+                    let clean = scrub_host(detail, host);
+                    if clean != detail {
+                        ev["detail"] = serde_json::Value::String(clean);
+                    }
+                }
+            }
+        }
+        v
+    }
+
     pub fn clear_log(&self) {
         self.log.lock().clear();
     }
@@ -949,17 +1049,12 @@ impl Shared {
 /// The app's built-in encrypted DNS servers (`Upstreams.kt`): named in full in a report.
 const BUILTIN_SERVERS: &[&str] = &["cloudflare-dns.com", "dns.quad9.net", "dns.google", "unfiltered.adguard-dns.com", "one.one.one.one"];
 
-/// What a report says of the resolver [`Upstream::describe`](upstream::Upstream::describe)
-/// names ("doh dns.example"): a built-in server as it is; any other host only as its provider's
-/// domain. Private DNS services put the user's profile in the host (`abc123.dns.nextdns.io`:
-/// `*.nextdns.io`), and a server under a dynamic-DNS or hosting name has
-/// the user's own name there (`dns.myname.duckdns.org`: `*.duckdns.org`, the suffix itself
-/// when it is one anyone can register under).
-fn report_server(described: &str) -> String {
-    let Some((kind, host)) = described.split_once(' ') else { return described.to_string() };
-    let host = host.trim_end_matches('.').to_ascii_lowercase();
+/// Returns `host` as it is for a built-in resolver, or only its provider domain (`*.example`)
+/// for a custom server whose subdomains can hold the user's profile or dynamic-DNS name.
+pub(crate) fn redact_host(host: &str) -> String {
+    let host = host.trim_start_matches('[').trim_end_matches(']').trim_end_matches('.').to_ascii_lowercase();
     if BUILTIN_SERVERS.contains(&host.as_str()) {
-        return format!("{kind} {host}");
+        return host;
     }
     let text = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
     let suffix = psl::suffix(host.as_bytes()).filter(|s| s.is_known());
@@ -969,7 +1064,41 @@ fn report_server(described: &str) -> String {
         (Some(s), _) => text(s.as_bytes()),
         _ => "?".into(),
     };
-    format!("{kind} *.{shown}")
+    format!("*.{shown}")
+}
+
+/// Replaces any occurrence of a custom resolver's `host` in `text` (case-insensitively) with
+/// [`redact_host`], so TLS certificate errors never carry a user's profile name into reports.
+pub(crate) fn scrub_host(text: &str, host: &str) -> String {
+    let needle = host.trim_start_matches('[').trim_end_matches(']').trim_end_matches('.').to_ascii_lowercase();
+    if needle.is_empty() || BUILTIN_SERVERS.contains(&needle.as_str()) {
+        return text.to_string();
+    }
+    let lower = text.to_ascii_lowercase();
+    if !lower.contains(&needle) {
+        return text.to_string();
+    }
+    let replacement = redact_host(&needle);
+    let mut out = String::with_capacity(text.len());
+    let mut at = 0;
+    while let Some(pos) = lower[at..].find(&needle) {
+        out.push_str(&text[at..at + pos]);
+        out.push_str(&replacement);
+        at += pos + needle.len();
+    }
+    out.push_str(&text[at..]);
+    out
+}
+
+/// What a report says of the resolver [`Upstream::describe`](upstream::Upstream::describe)
+/// names ("doh dns.example"): a built-in server as it is; any other host only as its provider's
+/// domain. Private DNS services put the user's profile in the host (`abc123.dns.nextdns.io`:
+/// `*.nextdns.io`), and a server under a dynamic-DNS or hosting name has
+/// the user's own name there (`dns.myname.duckdns.org`: `*.duckdns.org`, the suffix itself
+/// when it is one anyone can register under).
+fn report_server(described: &str) -> String {
+    let Some((kind, host)) = described.split_once(' ') else { return described.to_string() };
+    format!("{kind} {}", redact_host(host))
 }
 
 /// "local" or "public" for each resolver: what a report may say about them.
@@ -1729,5 +1858,51 @@ mod tests {
         assert!(s.cache.lock().insert(key.clone(), &resp, &dns::inspect(&resp).unwrap()));
         s.set_network_info("Wi-Fi", vec!["corp.example".into()]);
         assert_eq!(s.cache.lock().len(), 0);
+    }
+
+    /// A flood of wildcard subdomain lookups does not evict an earlier public host from the
+    /// rebinding guard; a network change clears it.
+    #[test]
+    fn subdomain_flood_does_not_evict_public_seen() {
+        let s = Shared::new(Config::default());
+        s.set_network(vec!["192.0.2.53:53".parse().unwrap()], true, false, 1);
+        let raw = dns::build_query(1, "rebind.attacker.test", 1);
+        let q = dns::parse_query(&raw).unwrap();
+        let mut resp = dns::blocked_response(&raw, &q, dns::BlockMode::NullIp, 300);
+        let l = resp.len();
+        let at = if q.edns { l - 11 - 4 } else { l - 4 };
+        resp[at..at + 4].copy_from_slice(&[203, 0, 113, 66]);
+        let info = dns::inspect(&resp).unwrap();
+        s.note_answer("rebind.attacker.test", &info);
+        for i in 0..1000 {
+            s.note_answer(&format!("p{i}.attacker.test"), &info);
+        }
+        assert!(s.saw_public_recently("rebind.attacker.test"), "flood evicted earlier public host");
+        assert!(!s.saw_public_recently("never-seen.example"), "unseen host must not match");
+        s.set_network(vec!["198.51.100.53:53".parse().unwrap()], true, false, 2);
+        assert!(!s.saw_public_recently("rebind.attacker.test"), "network change must clear public_seen");
+    }
+
+    /// A TLS name-mismatch error on a custom encrypted resolver redacts the user's profile
+    /// hostname before it reaches health events, so exported reports stay clean even after
+    /// switching upstreams.
+    #[tokio::test]
+    async fn custom_upstream_hostname_is_redacted_in_report_errors() {
+        let host = "myphone-abc123.dns.nextdns.io";
+        let dot = upstream::testing::dot_mismatched_cert(host).await;
+        let s = Shared::new(Config::default());
+        s.upstream.store(Arc::new(dot));
+        s.set_network(vec!["127.0.0.1:53".parse().unwrap()], true, false, 1);
+        let q = dns::build_query(1, "example.com", dns::TYPE_A);
+        let err = s.upstream_exchange(&q, || true).await.unwrap_err();
+        let detail = err.to_string();
+        assert!(!detail.contains("myphone-abc123"), "TLS error leaked custom hostname: {detail}");
+        assert!(detail.contains("*.nextdns.io"), "expected redacted provider domain in: {detail}");
+        s.dns_failure(health::Kind::DnsFailed, "example.com", 10, &detail);
+        // Switch away to System upstream: the earlier health event must still stay redacted.
+        s.upstream.store(Arc::new(upstream::Upstream::System));
+        let report = s.report_health_json(32).to_string();
+        assert!(!report.contains("myphone-abc123"), "exported problems leaked custom hostname: {report}");
+        assert!(report.contains("*.nextdns.io"), "expected redacted domain in report: {report}");
     }
 }

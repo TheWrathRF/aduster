@@ -46,34 +46,51 @@ struct Entry {
 /// The CNAME chain of a cached answer (None: it had none).
 pub type Cnames = Option<Arc<[Box<str>]>>;
 
-/// Addresses that only mean something on one network (split DNS, routers, captive portals).
+/// Addresses that only mean something on one network (split DNS, routers, captive portals) or are
+/// not globally routable (RFC 8215 local-use NAT64, multicast, reserved ranges).
 pub fn is_local(ip: &std::net::IpAddr) -> bool {
     match ip {
         std::net::IpAddr::V4(v4) => {
             let o = v4.octets();
-            v4.is_private() || v4.is_loopback() || v4.is_link_local() || v4.is_unspecified() || (o[0] == 100 && (o[1] & 0xC0) == 64)
+            v4.is_private()
+                || v4.is_loopback()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.is_broadcast()
+                || v4.is_multicast()
+                || o[0] == 0
+                || o[0] >= 240
+                || (o[0] == 100 && (o[1] & 0xC0) == 64)
+                || (o[0] == 192 && o[1] == 0 && o[2] == 0)
         }
         std::net::IpAddr::V6(v6) => {
             if let Some(v4) = embedded_v4(v6) {
                 return is_local(&std::net::IpAddr::V4(v4));
             }
-            let s = v6.segments()[0];
-            // Unique-local, link-local, and site-local (fec0::/10: deprecated, still handed out).
-            v6.is_loopback() || v6.is_unspecified() || (s & 0xFE00) == 0xFC00 || (s & 0xFFC0) == 0xFE80 || (s & 0xFFC0) == 0xFEC0
+            let s = v6.segments();
+            // RFC 8215 local-use NAT64 (`64:ff9b:1::/48`), unique-local, link-local, site-local
+            // (`fec0::/10`: deprecated, still handed out), and multicast.
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || (s[0] == 0x64 && s[1] == 0xff9b && s[2] == 1)
+                || (s[0] & 0xFE00) == 0xFC00
+                || (s[0] & 0xFFC0) == 0xFE80
+                || (s[0] & 0xFFC0) == 0xFEC0
         }
     }
 }
 
-/// The IPv4 address inside an IPv4-mapped (`::ffff:a.b.c.d`), NAT64 well-known prefix
-/// (`64:ff9b::a.b.c.d`) or 6to4 (`2002:aabb:ccdd::`) IPv6 address: a private one stays private
-/// written that way.
+/// The IPv4 address inside an IPv4-mapped (`::ffff:a.b.c.d`), IPv4-translated
+/// (`::ffff:0:a.b.c.d`), NAT64 well-known prefix (`64:ff9b::a.b.c.d`) or 6to4
+/// (`2002:aabb:ccdd::`) IPv6 address: a private one stays private written that way.
 pub fn embedded_v4(v6: &std::net::Ipv6Addr) -> Option<std::net::Ipv4Addr> {
     let s = v6.segments();
     let o = v6.octets();
     if let Some(m) = v6.to_ipv4_mapped() {
         return Some(m);
     }
-    if s[..6] == [0x64, 0xff9b, 0, 0, 0, 0] {
+    if s[..6] == [0, 0, 0, 0, 0xffff, 0] || s[..6] == [0x64, 0xff9b, 0, 0, 0, 0] {
         return Some(std::net::Ipv4Addr::new(o[12], o[13], o[14], o[15]));
     }
     if s[0] == 0x2002 {
@@ -278,10 +295,25 @@ mod tests {
         assert!(is_local(&"100.64.1.1".parse().unwrap()) && is_local(&"fd00::1".parse().unwrap()));
         assert!(!is_local(&"2606:4700::1".parse().unwrap()) && is_local(&"192.168.1.1".parse().unwrap()));
         // Site-local, and a private IPv4 address written as IPv6 (mapped, NAT64, 6to4).
-        for local in ["fec0::1", "::ffff:192.168.1.1", "64:ff9b::10.0.0.1", "2002:c0a8:0101::1"] {
+        for local in [
+            "fec0::1",
+            "::ffff:192.168.1.1",
+            "::ffff:0:192.168.1.1",
+            "::ffff:0:127.0.0.1",
+            "64:ff9b::10.0.0.1",
+            "64:ff9b:1::192.168.1.1",
+            "64:ff9b:1::93.184.216.34",
+            "2002:c0a8:0101::1",
+            "0.1.2.3",
+            "192.0.0.1",
+            "240.0.0.1",
+            "255.255.255.255",
+            "224.0.0.1",
+            "ff02::1",
+        ] {
             assert!(is_local(&local.parse().unwrap()), "{local}");
         }
-        for public in ["::ffff:93.184.216.34", "64:ff9b::5db8:d822", "2002:5db8:d822::1"] {
+        for public in ["::ffff:93.184.216.34", "::ffff:0:93.184.216.34", "64:ff9b::5db8:d822", "2002:5db8:d822::1"] {
             assert!(!is_local(&public.parse().unwrap()), "{public}");
         }
         assert_eq!(c.evict_local(), 1);

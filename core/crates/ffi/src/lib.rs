@@ -282,14 +282,56 @@ extern "system" fn native_init(mut env: JNIEnv, _: JClass, config: JString) -> j
     })
 }
 
+/// Reads the running app's package name and APK path from Android's framework so `proxy::intact`
+/// checks the running process's own installed package.
+#[cfg(target_os = "android")]
+fn ensure_app_origin(env: &mut JNIEnv) {
+    static DONE: OnceLock<()> = OnceLock::new();
+    if DONE.get().is_some() {
+        return;
+    }
+    let read = |env: &mut JNIEnv| -> Option<(String, String)> {
+        let at = env.find_class("android/app/ActivityThread").ok()?;
+        let app = env.call_static_method(at, "currentApplication", "()Landroid/app/Application;", &[]).ok()?.l().ok()?;
+        if app.is_null() {
+            return None;
+        }
+        let info = env.call_method(&app, "getApplicationInfo", "()Landroid/content/pm/ApplicationInfo;", &[]).ok()?.l().ok()?;
+        if info.is_null() {
+            return None;
+        }
+        let pkg_obj = env.get_field(&info, "packageName", "Ljava/lang/String;").ok()?.l().ok()?;
+        let dir_obj = env.get_field(&info, "sourceDir", "Ljava/lang/String;").ok()?.l().ok()?;
+        if pkg_obj.is_null() || dir_obj.is_null() {
+            return None;
+        }
+        let pkg: String = env.get_string(&JString::from(pkg_obj)).ok()?.into();
+        let dir: String = env.get_string(&JString::from(dir_obj)).ok()?.into();
+        Some((pkg, dir))
+    };
+    if let Some((pkg, dir)) = read(env) {
+        proxy::set_app_origin(&pkg, &dir);
+        let _ = DONE.set(());
+    } else if env.exception_check().unwrap_or(false) {
+        let _ = env.exception_clear();
+    }
+}
+
+#[cfg(not(target_os = "android"))]
+fn ensure_app_origin(_env: &mut JNIEnv) {}
+
 /// Whether this copy may start protection; `native_start` refuses when it may not.
-extern "system" fn native_intact(_env: JNIEnv, _: JClass) -> jboolean {
-    guard("intact", JNI_FALSE, || if proxy::intact() { JNI_TRUE } else { JNI_FALSE })
+extern "system" fn native_intact(mut env: JNIEnv, _: JClass) -> jboolean {
+    guard("intact", JNI_FALSE, || {
+        ensure_app_origin(&mut env);
+        if proxy::intact() { JNI_TRUE } else { JNI_FALSE }
+    })
 }
 
 /// Starts the TUN loop on its own thread. Takes ownership of `fd`.
-extern "system" fn native_start(_env: JNIEnv, _: JClass, fd: jint) -> jboolean {
+extern "system" fn native_start(mut env: JNIEnv, _: JClass, fd: jint) -> jboolean {
     guard("start", JNI_FALSE, || {
+        ensure_app_origin(&mut env);
         if !proxy::intact() {
             return JNI_FALSE;
         }
@@ -587,7 +629,7 @@ extern "system" fn native_report(mut env: JNIEnv, _: JClass) -> jni::sys::jstrin
             "engine": s.report_json(),
             "proxy": serde_json::from_str::<serde_json::Value>(&proxy::report_json()).unwrap_or_default(),
             "waiting_over_5s": proxy::stuck_requests_json(),
-            "problems": s.health_json(256),
+            "problems": s.report_health_json(256),
         })
         .to_string()
     });
@@ -676,6 +718,7 @@ extern "system" fn native_proxy_available(_env: JNIEnv, _: JClass) -> jboolean {
 extern "system" fn native_proxy_start(mut env: JNIEnv, _: JClass, config: JString) -> jint {
     let json = jstr(&mut env, &config);
     guard("proxy start", -1, || {
+        ensure_app_origin(&mut env);
         let Some(s) = shared() else { return -1 };
         let cfg: proxy::ProxyConfig = match serde_json::from_str(&json) {
             Ok(c) => c,

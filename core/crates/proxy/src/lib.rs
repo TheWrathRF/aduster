@@ -34,6 +34,11 @@ pub fn intact() -> bool {
     true
 }
 
+/// Records the running Android app's package name and APK path for the release build's check.
+pub fn set_app_origin(package: &str, source_dir: &str) {
+    let _ = (package, source_dir);
+}
+
 /// Generates a new CA. Returns (certificate PEM, PKCS#8 private key PEM).
 pub fn generate_ca() -> Result<(String, String), String> {
     Err(UNAVAILABLE.into())

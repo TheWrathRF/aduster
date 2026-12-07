@@ -558,6 +558,12 @@ fn dial_order(addrs: &[SocketAddr], (v4, v6): (bool, bool)) -> Vec<SocketAddr> {
     }
 }
 
+fn sanitize_error(err: io::Error, host: &str) -> io::Error {
+    let msg = err.to_string();
+    let clean = crate::scrub_host(&msg, host);
+    if clean == msg { err } else { io::Error::new(err.kind(), clean) }
+}
+
 async fn tls_connect(host: &str, port: u16, bootstrap: &[IpAddr], families: (bool, bool), connector: &TlsConnector) -> io::Result<TlsStream<TcpStream>> {
     // An IPv6 literal comes in brackets from a URL (`https://[2606:4700::1111]/dns-query`); the
     // lookup and the certificate check take the bare address.
@@ -567,12 +573,13 @@ async fn tls_connect(host: &str, port: u16, bootstrap: &[IpAddr], families: (boo
         // the dial: every lookup of the phone waits behind it.
         tokio::time::timeout(TLS_TIMEOUT, lookup_resolver(host, port))
             .await
-            .map_err(|_| io::Error::new(ErrorKind::TimedOut, "resolver name lookup timeout"))??
+            .map_err(|_| io::Error::new(ErrorKind::TimedOut, "resolver name lookup timeout"))?
+            .map_err(|e| sanitize_error(e, host))?
     } else {
         bootstrap.iter().map(|ip| SocketAddr::new(*ip, port)).collect()
     };
     let addrs = dial_order(&addrs, families);
-    let name = ServerName::try_from(host.to_string()).map_err(|e| io::Error::new(ErrorKind::InvalidInput, e))?;
+    let name = ServerName::try_from(host.to_string()).map_err(|e| sanitize_error(io::Error::new(ErrorKind::InvalidInput, e), host))?;
     let Some(&first) = addrs.first() else { return Err(io::Error::new(ErrorKind::NotFound, "no address")) };
     let plan = addrs.iter().enumerate().map(|(i, a)| (NEXT_ADDRESS_AFTER * i as u32, *a)).chain(std::iter::once((BACKUP_DIAL_AFTER, first)));
     // The first handshake to finish wins; dropping the set closes the others.
@@ -598,7 +605,7 @@ async fn tls_connect(host: &str, port: u16, bootstrap: &[IpAddr], families: (boo
             Err(e) => last = io::Error::other(e),
         }
     }
-    Err(last)
+    Err(sanitize_error(last, host))
 }
 
 pub struct Doh {
@@ -1121,6 +1128,42 @@ pub(crate) mod testing {
         let mut doh = Doh::new(&format!("https://dns.test:{port}/dns-query"), &["127.0.0.1".parse().unwrap()]).unwrap();
         doh.connector = TlsConnector::from(Arc::new(client));
         (Upstream::Doh(Arc::new(doh)), hits)
+    }
+
+    /// A DoT resolver configured with `host` that connects to a local TLS server presenting a
+    /// certificate for `other.example`, triggering a `rustls` name-mismatch error.
+    pub(crate) async fn dot_mismatched_cert(host: &str) -> Upstream {
+        let ck = rcgen::generate_simple_self_signed(vec!["other.example".into()]).unwrap();
+        let cert = ck.cert.der().clone();
+        let key = rustls_pki_types::PrivateKeyDer::try_from(ck.signing_key.serialize_der()).unwrap();
+        let server = rustls::ServerConfig::builder_with_provider(tls::provider())
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert.clone()], key)
+            .unwrap();
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server));
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = l.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            loop {
+                let Ok((s, _)) = l.accept().await else { return };
+                let a = acceptor.clone();
+                tokio::spawn(async move {
+                    let _ = a.accept(s).await;
+                });
+            }
+        });
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(cert).unwrap();
+        let client = rustls::ClientConfig::builder_with_provider(tls::provider())
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        let mut dot = Dot::new(host, port, &["127.0.0.1".parse().unwrap()]);
+        dot.connector = TlsConnector::from(Arc::new(client));
+        Upstream::Dot(Arc::new(dot))
     }
 }
 
