@@ -43,7 +43,7 @@ object FilterUpdater {
      * Bumped whenever the native page-filter compiler changes what it produces, so an app
      * update rebuilds the engine even when no list changed.
      */
-    private const val WEB_FORMAT = 11
+    private const val WEB_FORMAT = 12
     /**
      * The DNS table's format (the matcher's `TABLE_VERSION`): stored with the table's signature,
      * so an app update that changes it rebuilds the table instead of loading one it cannot read.
