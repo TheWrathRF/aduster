@@ -19,7 +19,13 @@ import app.aduster.ui.common.failedSummary
 import app.aduster.ui.common.phaseWeights
 import app.aduster.ui.common.progressFraction
 import app.aduster.ui.common.progressLabel
-import app.aduster.ui.filters.RULE_SYNTAX_HELP
+import app.aduster.ui.filters.NOT_A_SITE_HINT
+import app.aduster.ui.filters.RULE_SYNTAX
+import app.aduster.ui.filters.SiteCheckStep
+import app.aduster.ui.filters.gutterDigits
+import app.aduster.ui.filters.lineStarts
+import app.aduster.ui.filters.siteCheckStep
+import app.aduster.ui.settings.exclusionsToSave
 import app.aduster.ui.filters.SiteFixAction
 import app.aduster.ui.filters.activeRuleCount
 import app.aduster.ui.filters.allowSiteRule
@@ -40,6 +46,7 @@ import app.aduster.ui.log.LogLine
 import app.aduster.ui.log.proxySiteOf
 import app.aduster.ui.parseSiteCheck
 import com.sun.net.httpserver.HttpServer
+import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
@@ -392,7 +399,7 @@ class FiltersLogicTest {
     fun myRulesEmptyHelpIsShownOnce() {
         val placeholder = rulesEditorPlaceholder("")
         assertNotNull(placeholder)
-        assertNotEquals(RULE_SYNTAX_HELP, placeholder)
+        assertTrue(RULE_SYNTAX.none { (rule, _) -> rule == placeholder })
         assertFalse("empty editor placeholder must not repeat the syntax help", placeholder!!.contains("||ads.example.com^"))
         assertNull(rulesEditorPlaceholder("||ads.example^"))
     }
@@ -442,5 +449,66 @@ class FiltersLogicTest {
         val media = SiteCheck(decrypted = false, filteringActive = true, reasons = listOf(SiteReason("media", 6 * 3600L, null)))
         val lines = browserLines(media, Settings(httpsFiltering = true), pagesAvailable = true, userExcluded = false, now = now)
         assertTrue(lines.toString(), lines.any { "28 Nov 05:00" in it.first })
+    }
+
+    /**
+     * My rules' gutter: each line's number at the offset its line starts (a long rule may wrap),
+     * and as wide as the last number (a fixed width cut "10" at 200 % font).
+     */
+    @Test
+    fun ruleLineNumbersFollowTheText() {
+        assertArrayEquals(intArrayOf(0), lineStarts(""))
+        assertArrayEquals(intArrayOf(0, 4, 5), lineStarts("abc\n\nde"))
+        assertArrayEquals(intArrayOf(0, 2), lineStarts("a\n"))
+        assertEquals(2, gutterDigits(1))
+        assertEquals(2, gutterDigits(99))
+        assertEquals(3, gutterDigits(100))
+        assertEquals(4, gutterDigits(1234))
+    }
+
+    /** The Syntax card's rows: each a rule and a few words, no padding spaces to line them up. */
+    @Test
+    fun syntaxHelpIsRulesBesideWords() {
+        assertEquals(7, RULE_SYNTAX.size)
+        for ((rule, what) in RULE_SYNTAX) {
+            assertEquals(rule, rule.trim())
+            assertFalse(rule, rule.contains("  "))
+            assertTrue(rule, what.isNotBlank())
+        }
+        assertTrue(RULE_SYNTAX.any { it.first == "/^ad[0-9]+\\./" })
+    }
+
+    /**
+     * Fix a site: a name that is no site gets the hint; with the protection process not bound
+     * the card for the same name stays (going to the background), a new name waits, and a bind
+     * asks again (bound late, the card used to stay empty).
+     */
+    @Test
+    fun fixASiteSaysWhenTheNameIsNoSiteAndAsksAgainOnceBound() {
+        assertEquals(SiteCheckStep.CLEAR, siteCheckStep("  ", bound = true, checked = null))
+        assertEquals(SiteCheckStep.NOT_A_SITE, siteCheckStep("youtube", bound = true, checked = null))
+        assertEquals(SiteCheckStep.NOT_A_SITE, siteCheckStep("not a site", bound = false, checked = null))
+        assertEquals(SiteCheckStep.CHECK, siteCheckStep("https://www.example.com/a", bound = true, checked = null))
+        assertEquals(SiteCheckStep.CHECK, siteCheckStep("example.com", bound = true, checked = "example.com"))
+        assertEquals(SiteCheckStep.KEEP, siteCheckStep("example.com", bound = false, checked = "example.com"))
+        assertEquals(SiteCheckStep.WAIT, siteCheckStep("example.com", bound = false, checked = null))
+        assertEquals(SiteCheckStep.WAIT, siteCheckStep("other.example", bound = false, checked = "example.com"))
+        // A name in its own script is a site (asked in its ASCII form), not "no site".
+        assertEquals(SiteCheckStep.CHECK, siteCheckStep("münchen.de", bound = true, checked = null))
+        assertEquals(SiteCheckStep.KEEP, siteCheckStep("bücher.example", bound = false, checked = "xn--bcher-kva.example"))
+        assertTrue(NOT_A_SITE_HINT.contains("example.com"))
+    }
+
+    /**
+     * Excluded apps saves only a change: leaving it untouched wrote the settings (and its jobs)
+     * again; before the stored set is read nothing is saved over it.
+     */
+    @Test
+    fun excludedAppsSavesOnlyAChange() {
+        assertNull(exclusionsToSave(null, null))
+        assertNull(exclusionsToSave(setOf("a"), null))
+        assertNull(exclusionsToSave(setOf("a"), setOf("a")))
+        assertEquals(setOf("a", "b"), exclusionsToSave(setOf("a", "b"), setOf("a")))
+        assertEquals(emptySet<String>(), exclusionsToSave(emptySet(), setOf("a")))
     }
 }

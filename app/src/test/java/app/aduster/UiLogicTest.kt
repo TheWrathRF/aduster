@@ -1173,4 +1173,28 @@ class UiLogicTest {
         assertEquals("4 Dec 10:00", endTime(now + 7 * 86_400_000L, now, zone))
         assertEquals("28 Nov 00:30", endTime(now + (14 * 3600 + 30 * 60) * 1000L, now, zone))
     }
+
+    /**
+     * A shared settings file names the lists it would subscribe to, with their hosts, before it
+     * is applied (only a count was shown).
+     */
+    @Test
+    fun importNamesTheCustomListsItAddsAndRemoves() {
+        val old = app.aduster.settings.CustomList("custom-0000000a", "Old", "https://old.example/a.txt")
+        val kept = app.aduster.settings.CustomList("custom-0000000b", "Kept", "https://kept.example/b.txt")
+        val added = app.aduster.settings.CustomList("custom-0000000c", "Shared", "https://Lists.Other.example/c.txt")
+        val now = Settings(customLists = listOf(old, kept))
+        val file = SettingsBackup.encode(Settings(customLists = listOf(kept, added)))
+        val lines = SettingsBackup.decode(file, now)!!.summary
+        assertTrue(lines.toString(), "Custom lists: adds Shared (lists.other.example); removes Old (old.example)" in lines)
+        // A name from the file cannot push the host out of sight: one line, at most 40 characters.
+        val odd = app.aduster.settings.CustomList("custom-0000000d", "Totally\n\n\nnormal " + "x".repeat(80), "https://odd.example/d.txt")
+        val oddLine = SettingsBackup.decode(SettingsBackup.encode(Settings(customLists = listOf(odd))), Settings())!!.summary.single { it.startsWith("Custom lists:") }
+        assertFalse(oddLine, oddLine.contains('\n'))
+        assertTrue(oddLine, oddLine.endsWith("… (odd.example)"))
+        assertTrue(oddLine, oddLine.length < 80)
+        // No change, no line.
+        val same = SettingsBackup.decode(SettingsBackup.encode(now), now)!!.summary
+        assertTrue(same.toString(), same.none { it.startsWith("Custom lists:") })
+    }
 }

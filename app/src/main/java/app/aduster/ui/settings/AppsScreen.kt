@@ -6,6 +6,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.material3.Text
@@ -21,6 +22,8 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LifecycleEventEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import app.aduster.ui.BackBar
 import app.aduster.ui.InstalledApp
@@ -52,26 +55,37 @@ fun AppsScreen(vm: MainViewModel, onBack: () -> Unit) {
     // Kept across a rotation: read again from the store, a toggle whose save had not landed yet
     // would come back as the old set and be saved over the new one a second later.
     var excluded by rememberSaveable(stateSaver = NullableSetSaver) { mutableStateOf<Set<String>?>(null) }
+    // The set as last saved (null until read): leaving without a change saves nothing.
+    var saved by rememberSaveable(stateSaver = NullableSetSaver) { mutableStateOf<Set<String>?>(null) }
     // The exclusions as the screen opened: the order follows them, so a row does not jump away
     // from under the finger that toggled it.
     var opened by rememberSaveable(stateSaver = SetSaver) { mutableStateOf<Set<String>>(emptySet()) }
     LaunchedEffect(Unit) {
-        if (excluded == null) excluded = vm.storedSettings().excludedApps.also { opened = it }
+        if (excluded == null) excluded = vm.storedSettings().excludedApps.also { opened = it; saved = it }
     }
     val current = excluded ?: emptySet()
-    LaunchedEffect(excluded) {
-        val want = excluded ?: return@LaunchedEffect
-        delay(1000)
-        if (want != vm.storedSettings().excludedApps) vm.update { it.copy(excludedApps = want) }
+    fun flush() {
+        val want = exclusionsToSave(excluded, saved) ?: return
+        saved = want
+        vm.update { it.copy(excludedApps = want) }
     }
-    val latest by rememberUpdatedState(excluded)
+    LaunchedEffect(excluded) {
+        if (excluded == null) return@LaunchedEffect
+        delay(1000)
+        flush()
+    }
+    val latestFlush by rememberUpdatedState(::flush)
     // Not on a rotation: the set is kept across it, and each save rebuilds the VPN for every app.
     val activity = androidx.activity.compose.LocalActivity.current
     DisposableEffect(Unit) {
         onDispose {
-            if (activity?.isChangingConfigurations == true) return@onDispose
-            latest?.let { want -> vm.update { if (it.excludedApps == want) it else it.copy(excludedApps = want) } }
+            if (activity?.isChangingConfigurations != true) latestFlush()
         }
+    }
+    // Leaving the app saves too (as My rules does): an app excluded and opened within the second
+    // would otherwise still go through Aduster.
+    LifecycleEventEffect(Lifecycle.Event.ON_STOP) {
+        if (activity?.isChangingConfigurations != true) latestFlush()
     }
 
     // Filtered and sorted only when its inputs change, not for every icon that loads. An
@@ -81,7 +95,8 @@ fun AppsScreen(vm: MainViewModel, onBack: () -> Unit) {
         shownApps(apps.orEmpty(), query, showBackground, opened + current).sortedByDescending { it.pkg in opened }
     }
 
-    Column(Modifier.fillMaxSize()) {
+    // Above the keyboard while searching: the last results stay reachable.
+    Column(Modifier.fillMaxSize().imePadding()) {
         BackBar("Excluded apps", onBack)
         Text(
             "Excluded apps skip Aduster completely.",
@@ -111,6 +126,13 @@ fun AppsScreen(vm: MainViewModel, onBack: () -> Unit) {
         }
     }
 }
+
+/**
+ * What Excluded apps saves: the edited set when it differs from the one last saved, null when
+ * there is nothing to save (not read yet, or no change).
+ */
+internal fun exclusionsToSave(edited: Set<String>?, saved: Set<String>?): Set<String>? =
+    edited?.takeIf { saved != null && it != saved }
 
 /** A set of package names in the saved state, as a list (null: not read yet, nothing saved). */
 private val NullableSetSaver = androidx.compose.runtime.saveable.Saver<Set<String>?, ArrayList<String>>(

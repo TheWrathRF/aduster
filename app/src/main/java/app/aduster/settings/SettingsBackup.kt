@@ -131,6 +131,19 @@ object SettingsBackup {
             .joinToString("; ")
     }
 
+    private fun customLists(old: Settings, new: Settings): String? {
+        val byUrl = (old.customLists + new.customLists).associateBy { it.url }
+        fun urls(s: Settings) = s.customLists.map { it.url }.toSet()
+        return members(urls(old), urls(new)) { url ->
+            val host = runCatching { java.net.URI(url).host?.lowercase() }.getOrNull() ?: url
+            // The name comes from the file: one line and short, so the host stays in view.
+            byUrl[url]?.let { l ->
+                val name = l.name.replace(Regex("""\s+"""), " ").trim()
+                "${if (name.length > 40) name.take(39).trimEnd() + "…" else name} ($host)"
+            } ?: host
+        }
+    }
+
     private fun hosts(s: Settings) = s.httpsExclusions.lines().map { it.trim() }.filter { it.isNotEmpty() }.toSet()
 
     /** Every field :core reads but the two an import never changes ([KEPT_FIELDS]), most consequential first. */
@@ -164,6 +177,8 @@ object SettingsBackup {
     private fun summary(old: Settings, new: Settings, pages: Boolean, appName: (String) -> String): List<String> = buildList {
         add("${app.aduster.ui.counted(app.aduster.filters.UserRules.ruleCount(new.userRules), "rule")} of your own (now ${app.aduster.filters.UserRules.ruleCount(old.userRules)})")
         add("${app.aduster.ui.counted(new.customLists.size, "custom list")}, ${app.aduster.ui.counted(new.listOverrides.size, "list switch", "list switches")}")
+        // The lists a shared file would subscribe this phone to, by name and host.
+        customLists(old, new)?.let { add("Custom lists: $it") }
         for (f in FIELDS) {
             if (f.pages && !pages) continue
             f.change(old, new, appName)?.let { add("${f.name}: $it") }

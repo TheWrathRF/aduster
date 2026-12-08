@@ -13,6 +13,7 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.RowScope
@@ -186,37 +187,52 @@ fun RowCard(modifier: Modifier = Modifier, content: @Composable () -> Unit) {
 /**
  * Chips, one selected (filled), the others outlined: Filters' three views and the kind of
  * list in Add a list. The row scrolls sideways when the chips do not
- * fit (large fonts). [inset]: the screen gutter, or none inside a dialog.
+ * fit (large fonts), or with [wrap] continues on a second line (inside a dialog, where a chip cut
+ * at the edge reads as cut off, not as more to scroll). [inset]: the screen gutter, or none
+ * inside a dialog.
  */
 @Composable
-fun ChipTabs(options: List<String>, selected: Int, onSelect: (Int) -> Unit, modifier: Modifier = Modifier, inset: Dp = Gutter, trailing: @Composable RowScope.() -> Unit = {}) {
-    val p = LocalPalette.current
+fun ChipTabs(options: List<String>, selected: Int, onSelect: (Int) -> Unit, modifier: Modifier = Modifier, inset: Dp = Gutter, wrap: Boolean = false, trailing: @Composable RowScope.() -> Unit = {}) {
+    if (wrap) {
+        FlowRow(
+            modifier.padding(horizontal = inset),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            itemVerticalAlignment = Alignment.CenterVertically,
+        ) { Chips(options, selected, onSelect) }
+        return
+    }
     Row(
         modifier.horizontalScroll(rememberScrollState()).padding(horizontal = inset),
         horizontalArrangement = Arrangement.spacedBy(8.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        options.forEachIndexed { i, o ->
-            val on = i == selected
-            val fill by animateColorAsState(if (on) p.surfaceHigh else Color.Transparent, tween(Motion.MEDIUM), label = "chip fill")
-            val ink by animateColorAsState(if (on) p.text else p.muted, tween(Motion.MEDIUM), label = "chip ink")
-            Text(
-                o,
-                style = Type.bodyStrong.copy(fontSize = Type.heading.fontSize),
-                color = ink,
-                maxLines = 1,
-                modifier = Modifier
-                    // A 48 dp touch target around the 36 dp chip.
-                    .minimumInteractiveComponentSize()
-                    .clip(RoundedCornerShape(Corners.outer))
-                    .background(fill)
-                    .then(if (on) Modifier else Modifier.border(1.dp, p.line, RoundedCornerShape(Corners.outer)))
-                    .selectable(selected = on, role = Role.Tab) { onSelect(i) }
-                    .heightIn(min = 36.dp)
-                    .padding(horizontal = 16.dp, vertical = 8.dp),
-            )
-        }
+        Chips(options, selected, onSelect)
         trailing()
+    }
+}
+
+@Composable
+private fun Chips(options: List<String>, selected: Int, onSelect: (Int) -> Unit) {
+    val p = LocalPalette.current
+    options.forEachIndexed { i, o ->
+        val on = i == selected
+        val fill by animateColorAsState(if (on) p.surfaceHigh else Color.Transparent, tween(Motion.MEDIUM), label = "chip fill")
+        val ink by animateColorAsState(if (on) p.text else p.muted, tween(Motion.MEDIUM), label = "chip ink")
+        Text(
+            o,
+            style = Type.bodyStrong.copy(fontSize = Type.heading.fontSize),
+            color = ink,
+            maxLines = 1,
+            modifier = Modifier
+                // A 48 dp touch target around the 36 dp chip.
+                .minimumInteractiveComponentSize()
+                .clip(RoundedCornerShape(Corners.outer))
+                .background(fill)
+                .then(if (on) Modifier else Modifier.border(1.dp, p.line, RoundedCornerShape(Corners.outer)))
+                .selectable(selected = on, role = Role.Tab) { onSelect(i) }
+                .heightIn(min = 36.dp)
+                .padding(horizontal = 16.dp, vertical = 8.dp),
+        )
     }
 }
 
@@ -343,12 +359,13 @@ fun ListRow(
     titleColor: Color = LocalPalette.current.text,
     leading: (@Composable () -> Unit)? = null,
     detailColor: Color = LocalPalette.current.muted,
+    onClickLabel: String? = null,
     trailing: @Composable (() -> Unit)? = null,
 ) {
     Row(
         Modifier
             .fillMaxWidth()
-            .then(if (onClick != null) Modifier.clickable(onClick = onClick) else Modifier)
+            .then(if (onClick != null) Modifier.clickable(onClickLabel = onClickLabel, onClick = onClick) else Modifier)
             .heightIn(min = 56.dp)
             .padding(horizontal = Gutter, vertical = 14.dp),
         verticalAlignment = Alignment.CenterVertically,
@@ -383,7 +400,11 @@ fun AppIcon(icon: ImageBitmap?, modifier: Modifier = Modifier) {
 }
 
 @Composable
-fun Chevron() = Icon(AdIcons.Chevron, null, tint = LocalPalette.current.faint, modifier = Modifier.size(18.dp))
+fun Chevron(turned: Boolean = false) {
+    // Turned down while what it opens is shown.
+    val angle by animateFloatAsState(if (turned) 90f else 0f, tween(Motion.MEDIUM), label = "chevron")
+    Icon(AdIcons.Chevron, null, tint = LocalPalette.current.faint, modifier = Modifier.size(18.dp).rotate(angle))
+}
 
 @Composable
 fun ToggleRow(
@@ -614,20 +635,23 @@ fun InputField(
 ) {
     val p = LocalPalette.current
     val edge by animateColorAsState(if (error) p.warn else Color.Transparent, tween(Motion.MEDIUM), label = "field edge")
+    val clearable = icon != null && value.isNotEmpty()
+    // The same height with and without the clear button: its 48 dp target fills the pill's
+    // height instead of adding to the text's padding (the field grew from 48 to 72 dp on typing).
     Row(
         modifier
             .clip(CircleShape)
             .background(color)
             .border(1.dp, edge, CircleShape)
             .heightIn(min = 48.dp)
-            .padding(horizontal = 18.dp, vertical = 12.dp),
+            .padding(start = 18.dp, end = if (clearable) 4.dp else 18.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         if (icon != null) {
             Icon(icon, null, tint = p.muted, modifier = Modifier.size(18.dp))
             Spacer(Modifier.width(10.dp))
         }
-        Box(Modifier.weight(1f)) {
+        Box(Modifier.weight(1f).padding(vertical = 12.dp)) {
             if (value.isEmpty()) Text(placeholder, style = style, color = p.muted)
             BasicTextField(
                 value = value,
@@ -638,11 +662,13 @@ fun InputField(
                 modifier = Modifier.fillMaxWidth().semantics { contentDescription = label },
             )
         }
-        if (icon != null && value.isNotEmpty()) {
-            Icon(
-                AdIcons.Close, "Clear", tint = p.muted,
-                modifier = Modifier.padding(start = 8.dp).minimumInteractiveComponentSize().clip(CircleShape).clickable(role = Role.Button) { onChange("") }.padding(2.dp).size(18.dp),
-            )
+        if (clearable) {
+            Box(
+                Modifier.padding(start = 4.dp).size(48.dp).clip(CircleShape).clickable(role = Role.Button, onClickLabel = "Clear") { onChange("") },
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(AdIcons.Close, "Clear", tint = p.muted, modifier = Modifier.size(18.dp))
+            }
         }
     }
 }

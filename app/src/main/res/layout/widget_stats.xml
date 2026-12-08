@@ -8,7 +8,7 @@
     android:orientation="horizontal"
     android:paddingStart="16dp"
     android:paddingEnd="10dp"
-    android:paddingVertical="10dp">
+    android:paddingVertical="4dp">
 
     <LinearLayout
         android:layout_width="0dp"
@@ -16,18 +16,21 @@
         android:layout_weight="1"
         android:orientation="vertical">
 
-        <!-- Shrinks to fit beside the button ("Paused", a five-digit count at the 2 x 1 size). -->
+        <!-- Shrinks to fit beside the button ("Paused", a five-digit count at the 2 x 1 size).
+             Text and caption together are as tall as the button (48dp), so a 56dp cell holds the
+             widget; the smallest sizes in dp, so a large system font still fits the box. -->
         <TextView
             android:id="@+id/widget_count"
             android:layout_width="match_parent"
-            android:layout_height="40dp"
+            android:layout_height="32dp"
             android:autoSizeMaxTextSize="30sp"
-            android:autoSizeMinTextSize="14sp"
+            android:autoSizeMinTextSize="12dp"
             android:autoSizeStepGranularity="1sp"
             android:autoSizeTextType="uniform"
             android:fontFamily="@font/google_sans_medium"
             android:fontFeatureSettings="tnum"
             android:gravity="start|center_vertical"
+            android:includeFontPadding="false"
             android:maxLines="1"
             android:text="0"
             android:textColor="#FFEDEDEF"
@@ -50,14 +53,15 @@
             <TextView
                 android:id="@+id/widget_caption"
                 android:layout_width="0dp"
-                android:layout_height="18dp"
+                android:layout_height="16dp"
                 android:layout_weight="1"
                 android:autoSizeMaxTextSize="12sp"
-                android:autoSizeMinTextSize="9sp"
+                android:autoSizeMinTextSize="9dp"
                 android:autoSizeStepGranularity="0.5sp"
                 android:autoSizeTextType="uniform"
                 android:fontFamily="@font/google_sans_regular"
                 android:gravity="start|center_vertical"
+                android:includeFontPadding="false"
                 android:maxLines="1"
                 android:text="Blocked today"
                 android:textColor="#FF8E8E96"

@@ -15,6 +15,7 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -219,7 +220,12 @@ fun LogScreen(vm: MainViewModel) {
             Segmented(KINDS, kind, { kind = it })
             AppFilter(app?.let { appName(labels, it) }, onPick = { appDialog = true }, onClear = { app = null })
         }
-        Row(Modifier.fillMaxWidth().padding(start = Gutter, end = 4.dp), horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+        // Wraps at large fonts: the count or "N new" goes to a line of its own instead of being cut.
+        FlowRow(
+            Modifier.fillMaxWidth().padding(start = Gutter, end = 4.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            itemVerticalAlignment = Alignment.CenterVertically,
+        ) {
             FilterChip("Browsers", inBrowsers) { inBrowsers = it }
             FilterChip("Pages", pages) { pages = it }
             Spacer(Modifier.weight(1f))
@@ -336,11 +342,14 @@ private fun AppFilter(name: String?, onPick: () -> Unit, onClear: () -> Unit) {
     ) {
         Text(name ?: "App", style = Type.bodyStrong.copy(fontSize = Type.heading.fontSize), color = if (name != null) p.text else p.muted, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.widthIn(max = 160.dp))
         if (name != null) {
-            // A 48 dp target around the small cross, as the field's clear button.
-            Icon(
-                AdIcons.Close, "Show all apps", tint = p.muted,
-                modifier = Modifier.minimumInteractiveComponentSize().clip(RoundedCornerShape(50)).clickable(role = Role.Button, onClick = onClear).padding(2.dp).size(18.dp),
-            )
+            // As tall as the chip (a 48 dp box made the filled chip grow from 36 to 48 dp); a
+            // target smaller than 48 dp still takes touches up to 48 dp around it.
+            Box(
+                Modifier.size(36.dp).clip(RoundedCornerShape(50)).clickable(role = Role.Button, onClick = onClear),
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(AdIcons.Close, "Show all apps", tint = p.muted, modifier = Modifier.size(18.dp))
+            }
         } else {
             Icon(AdIcons.Chevron, null, tint = p.muted, modifier = Modifier.padding(start = 4.dp).size(16.dp).rotate(90f))
         }

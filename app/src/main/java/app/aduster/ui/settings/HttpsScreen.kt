@@ -5,13 +5,14 @@ import android.provider.Settings as AndroidSettings
 import android.widget.Toast
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
-import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
@@ -34,6 +35,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
@@ -53,6 +55,7 @@ import app.aduster.ui.common.Chevron
 import app.aduster.ui.common.Corners
 import app.aduster.ui.common.Group
 import app.aduster.ui.common.Gutter
+import app.aduster.ui.common.Haptics
 import app.aduster.ui.common.ListRow
 import app.aduster.ui.common.PillButton
 import app.aduster.ui.common.RowIcon
@@ -126,7 +129,8 @@ fun HttpsScreen(vm: MainViewModel, onBack: () -> Unit) {
 
     val folded = certificateStepsFolded(installed, needsNew)
 
-    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
+    // Above the keyboard: the never-decrypt editor and its Save sit at the end of the page.
+    Column(Modifier.fillMaxSize().imePadding().verticalScroll(rememberScrollState())) {
         BackBar("Page filtering", onBack)
         Intro("Removes ads inside web pages in Chromium browsers, using a certificate made on this phone. Firefox gets DNS filtering only.")
 
@@ -177,8 +181,9 @@ fun HttpsScreen(vm: MainViewModel, onBack: () -> Unit) {
                         "Certificate: installed",
                         leading = { RowIcon(AdIcons.Check, tint = p.accent) },
                         onClick = if (fingerprint != null) ({ showCertDetails = !showCertDetails }) else null,
+                        onClickLabel = if (showCertDetails) "Hide fingerprint" else "Show fingerprint",
                     ) {
-                        if (fingerprint != null) Chevron()
+                        if (fingerprint != null) Chevron(turned = showCertDetails)
                     }
                 } else {
                     ListRow(
@@ -313,12 +318,21 @@ fun HttpsScreen(vm: MainViewModel, onBack: () -> Unit) {
     }
 }
 
-/** Whole SHA-256 fingerprint, matching Android's certificate details; a long press copies it. */
-@OptIn(ExperimentalFoundationApi::class)
+/**
+ * Whole SHA-256 fingerprint, matching Android's certificate details; a tap copies it (a tap did
+ * nothing while TalkBack offered it as a button, and the long press that copied buzzed twice).
+ */
 @Composable
 private fun CertificateFingerprint(fp: String) {
     val p = LocalPalette.current
     val ctx = LocalContext.current
+    val view = LocalView.current
+    val copy = {
+        Haptics.confirm(view)
+        val cm = ctx.getSystemService(android.content.ClipboardManager::class.java)
+        cm.setPrimaryClip(android.content.ClipData.newPlainText("fingerprint", fp))
+        Toast.makeText(ctx, "Fingerprint copied", Toast.LENGTH_SHORT).show()
+    }
     Text("Certificate fingerprint (SHA-256)", style = Type.small, color = p.muted)
     Spacer(Modifier.height(4.dp))
     Text(
@@ -327,11 +341,7 @@ private fun CertificateFingerprint(fp: String) {
         color = p.text2,
         modifier = Modifier
             .clip(RoundedCornerShape(Corners.inner))
-            .combinedClickable(onClick = {}, onLongClickLabel = "Copy the fingerprint", onLongClick = {
-                val cm = ctx.getSystemService(android.content.ClipboardManager::class.java)
-                cm.setPrimaryClip(android.content.ClipData.newPlainText("fingerprint", fp))
-                Toast.makeText(ctx, "Fingerprint copied", Toast.LENGTH_SHORT).show()
-            }),
+            .clickable(onClickLabel = "Copy the fingerprint", onClick = copy),
     )
 }
 

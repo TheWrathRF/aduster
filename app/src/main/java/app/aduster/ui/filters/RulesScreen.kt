@@ -5,6 +5,8 @@ import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -37,6 +39,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.AnnotatedString
@@ -70,13 +73,27 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 
-internal const val RULE_SYNTAX_HELP = """||ads.example.com^     block, with subdomains
-@@||shop.example.com^  always allow
-|exact.example.com^|   this name only
-/^ad[0-9]+\./          regular expression
-example.com##.ad-box   hide (web pages)
-||example.com/ads/*    URL path (web pages)
-! comment"""
+/** The Syntax card: a rule and what it does. */
+internal val RULE_SYNTAX: List<Pair<String, String>> = listOf(
+    "||ads.example.com^" to "block, with subdomains",
+    "@@||shop.example.com^" to "always allow",
+    "|exact.example.com^|" to "this name only",
+    "/^ad[0-9]+\\./" to "regular expression",
+    "example.com##.ad-box" to "hide (web pages)",
+    "||example.com/ads/*" to "URL path (web pages)",
+    "! note" to "comment",
+)
+
+/** Where each line of [text] starts: one entry per line, the first 0. */
+internal fun lineStarts(text: String): IntArray {
+    val out = ArrayList<Int>()
+    out += 0
+    text.forEachIndexed { i, c -> if (c == '\n') out += i + 1 }
+    return out.toIntArray()
+}
+
+/** How many digits the line-number gutter is wide: the last line's, at least two. */
+internal fun gutterDigits(lines: Int): Int = maxOf(2, lines.toString().length)
 
 /** Placeholder shown inside an empty rules editor; syntax help stays once in the card below. */
 internal fun rulesEditorPlaceholder(text: String): String? = if (text.isEmpty()) "One rule per line" else null
@@ -103,6 +120,13 @@ fun RulesScreen(vm: MainViewModel, onBack: () -> Unit) {
     val dirty = edited != null && text.trimEnd() != s.userRules
     var layout by remember { mutableStateOf<TextLayoutResult?>(null) }
     val measurer = rememberTextMeasurer()
+    val density = LocalDensity.current
+    // The gutter is as wide as the last line's number at the current font size (a fixed 36 dp
+    // cut two-digit numbers at 200 %), and each number is measured once, not on every redraw.
+    val starts = remember(text) { lineStarts(text) }
+    val digits = gutterDigits(starts.size)
+    val numberWidth = remember(digits, density) { measurer.measure("8".repeat(digits), Type.mono).size.width }
+    val numbers = remember(p, density) { HashMap<Long, TextLayoutResult>() }
 
     LaunchedEffect(text) {
         delay(300)
@@ -160,20 +184,21 @@ fun RulesScreen(vm: MainViewModel, onBack: () -> Unit) {
                     .drawBehind {
                         val l = layout ?: return@drawBehind
                         val len = l.layoutInput.text.length
-                        val right = 26.dp.toPx()
-                        var start = 0
-                        text.split('\n').forEachIndexed { i, line ->
+                        val right = GUTTER_PAD.toPx() + numberWidth
+                        starts.forEachIndexed { i, start ->
                             if (start <= len) {
-                                val top = l.getLineTop(l.getLineForOffset(start.coerceAtMost(len)))
+                                val top = l.getLineTop(l.getLineForOffset(start))
                                 val n = i + 1
-                                val m = measurer.measure("$n", Type.mono.copy(color = if (n in errorLines) p.warn else p.muted))
+                                val warn = n in errorLines
+                                val m = numbers.getOrPut(n * 2L + if (warn) 1 else 0) {
+                                    measurer.measure("$n", Type.mono.copy(color = if (warn) p.warn else p.muted))
+                                }
                                 drawText(m, topLeft = Offset(right - m.size.width, top))
                             }
-                            start += line.length + 1
                         }
                     },
             ) {
-                Spacer(Modifier.width(36.dp))
+                Spacer(Modifier.width(GUTTER_PAD * 2 + with(density) { numberWidth.toDp() }))
                 BasicTextField(
                     value = text,
                     onValueChange = { if (edited != null) edited = it },
@@ -204,7 +229,7 @@ fun RulesScreen(vm: MainViewModel, onBack: () -> Unit) {
                 }
             }
             SectionHeading("Syntax")
-            Card { Text(RULE_SYNTAX_HELP, style = Type.mono, color = p.muted) }
+            Card { SyntaxHelp() }
             Text(
                 "Your rules override every list.",
                 style = Type.small,
@@ -216,6 +241,40 @@ fun RulesScreen(vm: MainViewModel, onBack: () -> Unit) {
         AnimatedVisibility(visible = dirty, enter = fadeIn(tween(Motion.MEDIUM)), exit = fadeOut(tween(Motion.SHORT))) {
             PillButton("Save rules", Modifier.fillMaxWidth().padding(Gutter), filled = true) {
                 vm.saveUserRules(text.trimEnd())
+            }
+        }
+    }
+}
+
+/** Space before the line numbers and between them and the text. */
+private val GUTTER_PAD = 10.dp
+
+/**
+ * Each rule beside what it does, the descriptions in a column of their own (one monospace block
+ * wrapped "subdomains" under the rules); one under the other when both do not fit (large fonts).
+ */
+@Composable
+private fun SyntaxHelp() {
+    val p = LocalPalette.current
+    val measurer = rememberTextMeasurer()
+    val density = LocalDensity.current
+    BoxWithConstraints(Modifier.fillMaxWidth()) {
+        val ruleWidth = remember(density) { with(density) { RULE_SYNTAX.maxOf { measurer.measure(it.first, Type.mono).size.width }.toDp() } }
+        val sideBySide = ruleWidth + 16.dp + 120.dp <= maxWidth
+        Column(verticalArrangement = Arrangement.spacedBy(if (sideBySide) 6.dp else 10.dp)) {
+            RULE_SYNTAX.forEach { (rule, what) ->
+                if (sideBySide) {
+                    Row {
+                        Text(rule, style = Type.mono, color = p.text2, modifier = Modifier.width(ruleWidth).alignByBaseline())
+                        Spacer(Modifier.width(16.dp))
+                        Text(what, style = Type.small, color = p.muted, modifier = Modifier.weight(1f).alignByBaseline())
+                    }
+                } else {
+                    Column {
+                        Text(rule, style = Type.mono, color = p.text2)
+                        Text(what, style = Type.small, color = p.muted)
+                    }
+                }
             }
         }
     }

@@ -1,9 +1,10 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- updatePeriodMillis=0: the widget never schedules wakeups; it refreshes when the screen turns on. -->
+<!-- updatePeriodMillis=0: the widget never schedules wakeups; it refreshes when the screen turns on.
+     minHeight 56dp: the 48dp button and its padding fit the smallest cell a launcher gives it. -->
 <appwidget-provider xmlns:android="http://schemas.android.com/apk/res/android"
     android:initialLayout="@layout/widget_stats"
     android:minWidth="130dp"
-    android:minHeight="50dp"
+    android:minHeight="56dp"
     android:resizeMode="horizontal|vertical"
     android:targetCellWidth="2"
     android:targetCellHeight="1"

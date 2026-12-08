@@ -2,6 +2,7 @@ package app.aduster.ui.filters
 
 import android.widget.Toast
 import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -248,19 +249,46 @@ fun FiltersScreen(vm: MainViewModel, open: (Sub) -> Unit) {
         }
     }
     LaunchedEffect(Unit) { vm.refreshFilterMeta() }
-    LaunchedEffect(domain, recheck, s.userRules, s.httpsExclusions) {
+    var notASite by remember { mutableStateOf(false) }
+    // Asked again when the protection process binds: bound late (a restored screen), the first
+    // check got no answer and the card stayed empty.
+    val bound = vm.client.core.collectAsStateWithLifecycle().value != null
+    LaunchedEffect(domain, recheck, s.userRules, s.httpsExclusions, bound) {
         if (domain.isBlank()) {
             checkedHost = null
             verdict = null
             site = null
+            notASite = false
             return@LaunchedEffect
         }
         delay(250)
+        when (siteCheckStep(domain, bound, checkedHost)) {
+            SiteCheckStep.CLEAR, SiteCheckStep.CHECK -> Unit
+            SiteCheckStep.KEEP -> {
+                notASite = false
+                return@LaunchedEffect
+            }
+            SiteCheckStep.NOT_A_SITE -> {
+                checkedHost = null
+                verdict = null
+                site = null
+                notASite = true
+                return@LaunchedEffect
+            }
+            SiteCheckStep.WAIT -> {
+                checkedHost = null
+                verdict = null
+                site = null
+                notASite = false
+                return@LaunchedEffect
+            }
+        }
+        notASite = false
         // The name and its answers change together: while the answers were asked, the new name
         // stood beside the old name's verdict and buttons.
-        val d = UserRules.siteHost(domain)
-        val v = if (d != null) withContext(Dispatchers.IO) { vm.checkDomain(d) } else null
-        val c = if (d != null) withContext(Dispatchers.IO) { vm.checkSite(d) } else null
+        val d = fixSiteHost(domain) ?: return@LaunchedEffect
+        val v = withContext(Dispatchers.IO) { vm.checkDomain(d) }
+        val c = withContext(Dispatchers.IO) { vm.checkSite(d) }
         checkedHost = d
         verdict = v
         site = c
@@ -368,6 +396,7 @@ fun FiltersScreen(vm: MainViewModel, open: (Sub) -> Unit) {
                             FixSiteSection(
                                 domain = domain,
                                 onDomainChange = { domain = it },
+                                notASite = notASite,
                                 host = checkedHost,
                                 verdict = verdict,
                                 site = site,
@@ -507,6 +536,7 @@ private fun SummaryLine(meta: FilterMeta, inUse: List<String>, pageRules: Boolea
 private fun FixSiteSection(
     domain: String,
     onDomainChange: (String) -> Unit,
+    notASite: Boolean,
     host: String?,
     verdict: DomainCheck?,
     site: SiteCheck?,
@@ -526,7 +556,11 @@ private fun FixSiteSection(
             Modifier.fillMaxWidth().padding(horizontal = Gutter),
             label = "Site to check",
             icon = AdIcons.Search,
+            error = notASite,
         )
+        AnimatedVisibility(visible = notASite, enter = fadeIn(tween(Motion.MEDIUM)), exit = fadeOut(tween(Motion.SHORT))) {
+            Text(NOT_A_SITE_HINT, style = Type.small, color = p.warn, modifier = Modifier.padding(start = Gutter + 18.dp, top = 6.dp))
+        }
         AnimatedContent(
             targetState = Triple(host, verdict, site),
             transitionSpec = { fadeIn(tween(Motion.MEDIUM)) togetherWith fadeOut(tween(Motion.SHORT)) },
@@ -564,6 +598,49 @@ private fun FixSiteSection(
                 Spacer(Modifier.height(4.dp))
             }
         }
+    }
+}
+
+internal const val NOT_A_SITE_HINT = "Enter a domain like example.com"
+
+/** What Fix a site does with its field once the typing pauses. */
+internal enum class SiteCheckStep {
+    /** Nothing typed: no card. */
+    CLEAR,
+
+    /** Not a site name: no card, and the hint. */
+    NOT_A_SITE,
+
+    /** Ask the protection process. */
+    CHECK,
+
+    /** Not bound (the app went to the background): the card shown for this name stays. */
+    KEEP,
+
+    /** Not bound and no answer for this name yet: no card until it binds. */
+    WAIT,
+}
+
+/**
+ * The site Fix a site asks about: as typed or pasted, a name in its own script ("münchen.de") in
+ * the ASCII form DNS uses.
+ */
+internal fun fixSiteHost(input: String): String? {
+    UserRules.siteHost(input)?.let { return it }
+    val t = input.trim()
+    val name = t.substringAfter("://", t).substringBefore('/').substringBefore('?').substringBefore('#').substringAfterLast('@').substringBefore(':')
+    val ascii = runCatching { java.net.IDN.toASCII(name) }.getOrNull() ?: return null
+    return UserRules.siteHost(ascii)
+}
+
+/** [checked]: the name the card on screen answers for. */
+internal fun siteCheckStep(input: String, bound: Boolean, checked: String?): SiteCheckStep {
+    if (input.isBlank()) return SiteCheckStep.CLEAR
+    val d = fixSiteHost(input) ?: return SiteCheckStep.NOT_A_SITE
+    return when {
+        bound -> SiteCheckStep.CHECK
+        d == checked -> SiteCheckStep.KEEP
+        else -> SiteCheckStep.WAIT
     }
 }
 
@@ -642,7 +719,7 @@ private fun AddListDialog(known: Set<String>, onDismiss: () -> Unit, onAdd: (Str
         // as the views it will show under.
         if (HttpsConfig.available) {
             Spacer(Modifier.height(12.dp))
-            ChipTabs(listOf(FilterTab.DNS.label, FilterTab.PAGES.label), web, { web = it }, inset = 0.dp)
+            ChipTabs(listOf(FilterTab.DNS.label, FilterTab.PAGES.label), web, { web = it }, inset = 0.dp, wrap = true)
         }
     }
 }

@@ -165,7 +165,11 @@ private fun ShareSheet(vm: MainViewModel, host: String, settings: Settings, onDo
     ModalBottomSheet(onDismissRequest = { onDone(null) }, containerColor = p.surface, dragHandle = null) {
         Column(Modifier.verticalScroll(rememberScrollState()).padding(top = 20.dp, bottom = 16.dp).navigationBarsPadding()) {
             Text(host, style = Type.dialogTitle, color = p.text, maxLines = 2, overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(horizontal = Gutter + 4.dp, vertical = 4.dp))
-            if (!checked || !read) return@Column
+            if (!checked || !read) {
+                // Up to 3 s while the protection process binds: a line, not an empty sheet.
+                Text("Checking…", style = Type.small, color = p.muted, modifier = Modifier.padding(horizontal = Gutter + 4.dp))
+                return@Column
+            }
             browserLines(site, settings, HttpsConfig.available, userExcluded).forEach { (line, warn) ->
                 Text(line, style = Type.small, color = if (warn) p.warn else p.muted, modifier = Modifier.padding(horizontal = Gutter + 4.dp))
             }

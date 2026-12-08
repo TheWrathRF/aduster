@@ -17,6 +17,7 @@ import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -277,10 +278,10 @@ fun HomeScreen(
                 }
                 Column(Modifier.clearAndSetSemantics { contentDescription = listOfNotNull("Blocked today: ${fmt(stats.blocked)}", trend).joinToString(", ") }) {
                     RollingNumber(fmt(stats.blocked), Type.display, p.text, value = stats.blocked, animate = !unknown)
-                    Row(verticalAlignment = Alignment.CenterVertically) {
+                    // The badge goes under the words when both do not fit (large fonts).
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(4.dp), itemVerticalAlignment = Alignment.CenterVertically) {
                         Text("Blocked today", style = Type.small, color = p.muted)
                         if (trend != null) {
-                            Spacer(Modifier.width(8.dp))
                             Text(
                                 trend,
                                 style = Type.small,
