@@ -122,14 +122,38 @@ internal fun pauseDeadline(pausedUntil: Long, nowWall: Long, nowBoot: Long): Lon
 
 /**
  * Whether a command that ends with protection off takes the card away and ends the service:
- * unless protection runs again or a start other than the ending command waits ([startsQueued]
- * counts the start commands not finished; [ownStart]: the ending command is a start that
- * failed, still among them). A later command (a second tap on Turn off, the card's re-post, the
- * pause alarm) used to keep the card up under a stopped protection while the app held the
- * service bound, or end the service under a start still on its way.
+ * unless protection runs again or a start waits ([startsQueued] counts the start commands not
+ * finished). A later command (a second tap on Turn off, the card's re-post, the pause alarm)
+ * used to keep the card up under a stopped protection while the app held the service bound, or
+ * end the service under a start still on its way.
  */
-internal fun serviceEnds(running: Boolean, startsQueued: Int, ownStart: Boolean = false): Boolean =
-    !running && startsQueued - (if (ownStart) 1 else 0) <= 0
+internal fun serviceEnds(running: Boolean, startsQueued: Int): Boolean = !running && startsQueued <= 0
+
+/**
+ * [serviceEnds] for a command that ends with protection off in the turn of the start holding
+ * [ownStart] (null: no start holds the turn). Every stop in a start's turn is that start's
+ * outcome, whichever step stopped (a failed rebuild of a running protection too), so the start's
+ * own place in [startsQueued] is given back first, once; only other starts keep the service.
+ */
+internal fun endsAfterStop(running: Boolean, startsQueued: java.util.concurrent.atomic.AtomicInteger, ownStart: java.util.concurrent.atomic.AtomicBoolean?): Boolean {
+    if (ownStart?.getAndSet(false) == true) startsQueued.decrementAndGet()
+    return serviceEnds(running, startsQueued.get())
+}
+
+/**
+ * Whether the screen-on certificate check, run after the tasks queued before it, rebuilds the
+ * protection: only while it runs with page filtering on, and when the certificate's trust
+ * ([trustedNow]) differs from what was last read ([trustedBefore], null: not read yet).
+ */
+internal fun caRecheckChanges(running: Boolean, httpsFiltering: Boolean, trustedNow: Boolean, trustedBefore: Boolean?): Boolean =
+    running && httpsFiltering && trustedNow != trustedBefore
+
+/**
+ * Whether ending a pause goes into the timeline: only while protection runs. A resume while it
+ * is off (the end-of-pause alarm after the filtering process ended during a pause) clears the
+ * pause silently, as a start does with one that ran out.
+ */
+internal fun resumeIsLogged(running: Boolean, pausedUntil: Long): Boolean = running && pausedUntil != 0L
 
 /**
  * Whether a command's answer keeps the service sticky (restarted by Android after its process
@@ -381,8 +405,10 @@ class AdusterVpnService : VpnService() {
                     if (running) serially { if (running) ensureProtectionNotification() }
                     if (settings.httpsFiltering && running && SystemClock.elapsedRealtime() - caCheckedAt > CERT_RECHECK_MS) {
                         serially {
+                            // Read again in turn: a stop queued before this one may have run.
+                            if (!running || !settings.httpsFiltering) return@serially
                             caCheckedAt = SystemClock.elapsedRealtime()
-                            if (CaManager.stillInstalled(this@AdusterVpnService) != caTrusted?.second) {
+                            if (caRecheckChanges(running, settings.httpsFiltering, CaManager.stillInstalled(this@AdusterVpnService), caTrusted?.second)) {
                                 caTrusted = null
                                 reconfigure()
                             }
@@ -415,13 +441,20 @@ class AdusterVpnService : VpnService() {
             withField(withField(NativeCore.nativeDiagnostics(), "private_dns_strict", "${monitor?.privateDnsStrict ?: false}"), "lockdown", "$lockdown")
         // While protection is off the lists are loaded for the check (and not on every app
         // open); the answer says whether the engine runs.
+        // In turn with the protection's tasks (see [serially]): loading the tables waits on the
+        // settings, and a start running meanwhile prepared the engine and loaded them a second
+        // time. Binder threads only, never the main thread a task may wait for.
         override fun checkDomain(name: String): String = runBlocking(serial) {
-            initialize()
-            withField(NativeCore.nativeCheckDomain(name), "running", "$running")
+            lifecycle.withLock {
+                initialize()
+                withField(NativeCore.nativeCheckDomain(name), "running", "$running")
+            }
         }
         override fun explainHost(host: String): String = runBlocking(serial) {
-            initialize()
-            withField(withField(NativeCore.nativeExplainHost(host), "running", "$running"), "https_state", "\"$httpsState\"")
+            lifecycle.withLock {
+                initialize()
+                withField(withField(NativeCore.nativeExplainHost(host), "running", "$running"), "https_state", "\"$httpsState\"")
+            }
         }
         override fun clearLog() = NativeCore.nativeClearLog()
         override fun resetStats() = NativeCore.nativeResetStats()
@@ -857,7 +890,7 @@ class AdusterVpnService : VpnService() {
             throw e
         } catch (e: Exception) {
             Log.e(TAG, "protection start failed", e)
-            stopProtection(userInitiated = false, reason = "an internal error (${e.javaClass.simpleName})", startId = startId, ownStart = true)
+            stopProtection(userInitiated = false, reason = "an internal error (${e.javaClass.simpleName})", startId = startId)
         }
     }
 
@@ -866,7 +899,7 @@ class AdusterVpnService : VpnService() {
         if (restart && !running && !settings.enabled) {
             // Restarted after the user turned protection off (a command answered "sticky" just
             // before the stop): nothing starts and no list is loaded; the card and the service go.
-            withContext(Dispatchers.Main) { endStopped(startId, ownStart = true) }
+            withContext(Dispatchers.Main) { endStopped(startId) }
             return
         }
         initialize()
@@ -876,14 +909,14 @@ class AdusterVpnService : VpnService() {
         }
         if (prepare(this) != null) {
             // VPN consent is missing (never given, or revoked): the UI has to ask again.
-            stopProtection(userInitiated = false, reason = "the VPN permission is missing", notify = false, startId = startId, ownStart = true)
+            stopProtection(userInitiated = false, reason = "the VPN permission is missing", notify = false, startId = startId)
             Notifications.showRevoked(this)
             return
         }
         if (!intact) {
             // Trying again cannot help: the notification does not offer it, and Home says why.
             val reason = "this copy of Aduster was modified; install it from its official release"
-            stopProtection(userInitiated = false, reason = reason, notify = false, startId = startId, ownStart = true)
+            stopProtection(userInitiated = false, reason = reason, notify = false, startId = startId)
             Notifications.showStopped(this, reason, retry = false)
             return
         }
@@ -893,7 +926,7 @@ class AdusterVpnService : VpnService() {
         proxyPort = startProxy(settings)
         val tun = buildTun(settings)
         if (tun == null || !startEngine(tun)) {
-            stopProtection(userInitiated = false, reason = "the tunnel could not be set up", startId = startId, ownStart = true)
+            stopProtection(userInitiated = false, reason = "the tunnel could not be set up", startId = startId)
             return
         }
         running = true
@@ -957,9 +990,9 @@ class AdusterVpnService : VpnService() {
      * [reason] goes to the timeline; a stop nobody asked for is also announced ([notify]):
      * otherwise protection could be off for hours without anyone noticing. [startId]: the
      * command that stops (a stop without one, such as a failed rebuild, passes the newest);
-     * [ownStart]: it is a start that failed (see [serviceEnds]).
+     * In a start's turn, the stop ends that start (see [endsAfterStop]).
      */
-    private suspend fun stopProtection(userInitiated: Boolean, reason: String, notify: Boolean = true, startId: Int = latestStartId, ownStart: Boolean = false) {
+    private suspend fun stopProtection(userInitiated: Boolean, reason: String, notify: Boolean = true, startId: Int = latestStartId) {
         // A pause ended by turning off is closed in the timeline first. Only turning off ends a
         // pause: after any other stop it goes on when protection starts again.
         if (running && pausedUntil != 0L && userInitiated) Timeline.add(this, Timeline.RESUMED, "turned off", code = "off")
@@ -986,21 +1019,22 @@ class AdusterVpnService : VpnService() {
         withContext(Dispatchers.Main) {
             // Not while a "Turn on" waits behind this stop: it must find the service alive and
             // its card up. The newest id ([startId] by default) may be that start's own.
-            // A failing start gives its own place in [startsQueued] back here, on the main thread
-            // with the decision: a card re-post after this must not count it as a start still on
-            // its way (it would put the card back, sticky, over protection that is off).
-            val ownCounted = ownStart && ownStartCount?.getAndSet(false) == true
-            if (ownCounted) startsQueued.decrementAndGet()
-            if (serviceEnds(running, startsQueued.get(), ownStart && !ownCounted)) {
+            // A start whose turn this is gives its own place in [startsQueued] back here, on the
+            // main thread with the decision: a card re-post after this must not count it as a
+            // start still on its way (it would put the card back, sticky, over protection that is off).
+            if (endsAfterStop(running, startsQueued, ownStartCount)) {
                 stopForeground(STOP_FOREGROUND_REMOVE)
                 stopSelfResult(maxOf(startId, reposted))
             }
         }
     }
 
-    /** Ends command [startId], which found protection off, with its card (see [serviceEnds]). Main thread. */
-    private fun endStopped(startId: Int, ownStart: Boolean = false) {
-        if (!serviceEnds(running, startsQueued.get(), ownStart)) return
+    /**
+     * Ends command [startId], which found protection off, with its card (see [endsAfterStop]: a
+     * start ending this way gives its place back first). Main thread.
+     */
+    private fun endStopped(startId: Int) {
+        if (!endsAfterStop(running, startsQueued, ownStartCount)) return
         stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf(maxOf(startId, reposted))
     }
@@ -1040,7 +1074,7 @@ class AdusterVpnService : VpnService() {
             }
             return
         }
-        if (pausedUntil != 0L) Timeline.add(this, Timeline.RESUMED, if (auto) "the pause ran out" else "by you")
+        if (resumeIsLogged(running, pausedUntil)) Timeline.add(this, Timeline.RESUMED, if (auto) "the pause ran out" else "by you")
         setPause(0, 0)
     }
 
@@ -1103,8 +1137,13 @@ class AdusterVpnService : VpnService() {
         if (running) reconfigure()
     }
 
-    /** Rebuilds the tunnel only if something it was built from changed (routes, app exclusions, proxy). */
+    /**
+     * Rebuilds the tunnel only if something it was built from changed (routes, app exclusions,
+     * proxy). Only while protection runs: called after a stop, it would build a tunnel and start
+     * the DNS engine under a protection shown as off, with no network monitor and no card.
+     */
     private suspend fun reconfigure() {
+        if (!running) return
         checkLockdown()
         proxyPort = startProxy(settings)
         val (step, tun) = planTunnel(signature(settings), { tunSignature }) { buildTun(settings) }

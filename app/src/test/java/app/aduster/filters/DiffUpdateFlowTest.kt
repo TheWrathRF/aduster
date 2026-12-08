@@ -15,6 +15,12 @@ import java.util.concurrent.atomic.AtomicInteger
  * checksum, falls back to the full download, and a full download still comes every few days.
  */
 class DiffUpdateFlowTest {
+    /** These tests serve lists from this computer, which the app refuses as a local address. */
+    @org.junit.Before
+    fun allowTheLocalServer() {
+        FilterUpdater.refuse = { null }
+    }
+
     private fun withSum(t: String) = t.replace("SUM", DiffUpdates.abpChecksum(t.replace("SUM", "x")))
 
     // Patches valid for a minute: p1 is due 50 s after the test's first check, p2 60 s after it.

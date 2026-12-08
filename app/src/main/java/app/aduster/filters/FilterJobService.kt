@@ -14,6 +14,7 @@ import app.aduster.settings.SettingsStore
 import app.aduster.vpn.AdusterVpnService
 import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
@@ -38,7 +39,9 @@ class FilterJobService : JobService() {
 
     override fun onStartJob(params: JobParameters): Boolean {
         val id = params.jobId
-        running[id] = scope.launch {
+        // Registered before it starts, and removed only as itself: a run the system stopped ends
+        // later in native code, and its end must not take away the run started after it.
+        val job = scope.launch(start = CoroutineStart.LAZY) {
             var retry = false
             try {
                 retry = FilterJobs.run(applicationContext, id, params.extras)
@@ -47,10 +50,12 @@ class FilterJobService : JobService() {
                 android.util.Log.w("Aduster", "list job $id: $e")
                 retry = true
             } finally {
-                running.remove(id)
+                coroutineContext[Job]?.let { running.remove(id, it) }
                 jobFinished(params, retry)
             }
         }
+        running[id] = job
+        job.start()
         return true
     }
 
@@ -68,6 +73,26 @@ class FilterJobService : JobService() {
         scope.coroutineContext[Job]?.cancel()
         super.onDestroy()
     }
+}
+
+/**
+ * Which run of each job id is the current one. A run the system stopped goes on until its
+ * download or compile ends in native code; a run started after it for the same id is the current
+ * one, and the stopped run's end must not clear that run's mark, progress or requests.
+ */
+internal class JobTurns {
+    private val next = java.util.concurrent.atomic.AtomicLong()
+    private val owners = ConcurrentHashMap<Int, Long>()
+
+    /** A new run of [id], now the current one; its turn. */
+    fun begin(id: Int): Long = next.incrementAndGet().also { owners[id] = it }
+
+    fun current(id: Int, turn: Long): Boolean = owners[id] == turn
+
+    /** Ends run [turn] of [id]: true when it was still the current one (it cleans up after itself). */
+    fun end(id: Int, turn: Long): Boolean = owners.remove(id, turn)
+
+    operator fun contains(id: Int): Boolean = owners.containsKey(id)
 }
 
 object FilterJobs {
@@ -250,8 +275,8 @@ object FilterJobs {
         if (!scheduled({ js.schedule(job(true)) }, { js.schedule(job(false)) }) && shown) done(ID_COMPILE)
     }
 
-    /** Job ids whose work runs right now in this process. */
-    private val executing: MutableSet<Int> = ConcurrentHashMap.newKeySet()
+    /** Job ids whose work runs right now in this process, with the current run of each. */
+    private val executing = JobTurns()
 
     /** The job [id] runs right now in this process (not merely pending). */
     @Suppress("UNUSED_PARAMETER")
@@ -327,13 +352,13 @@ object FilterJobs {
     }
 
     /** Rebuilds the engines whose inputs changed and tells :core which ones to load. */
-    private suspend fun compileNow(ctx: Context, id: Int, readSettings: suspend () -> Settings, force: Boolean) {
+    private suspend fun compileNow(ctx: Context, show: (Progress) -> Unit, readSettings: suspend () -> Settings, force: Boolean) {
         val web = FilterUpdater.webWanted(ctx, readSettings())
-        publish(id, Progress(UpdatePhase.APPLYING_DNS, withPages = web))
+        show(Progress(UpdatePhase.APPLYING_DNS, withPages = web))
         val dns = FilterUpdater.compile(ctx, readSettings, force)
         if (dns) AdusterVpnService.notifyFiltersChanged(ctx, dns = true, web = false)
         if (FilterUpdater.webWanted(ctx, readSettings())) {
-            publish(id, Progress(UpdatePhase.BUILDING_PAGES, withPages = true))
+            show(Progress(UpdatePhase.BUILDING_PAGES, withPages = true))
             val webBuilt = FilterUpdater.compileWeb(ctx, readSettings, force)
             if (webBuilt) AdusterVpnService.notifyFiltersChanged(ctx, dns = false, web = true)
         }
@@ -343,14 +368,16 @@ object FilterJobs {
     /** Runs one job; true = retry later. */
     internal suspend fun run(ctx: Context, id: Int, extras: PersistableBundle): Boolean {
         var waiting = false
-        executing += id
+        val turn = executing.begin(id)
+        // Progress only from the current run (see [JobTurns]).
+        val show: (Progress) -> Unit = { p -> if (executing.current(id, turn)) publish(id, p) }
         try {
             val readSettings: suspend () -> Settings = { SettingsStore.get(ctx).data.first() }
             var force = extras.getBoolean(EXTRA_FORCE, false)
             while (true) {
                 val retry = when (id) {
                     ID_COMPILE -> {
-                        compileNow(ctx, id, readSettings, force)
+                        compileNow(ctx, show, readSettings, force)
                         false
                     }
                     else -> {
@@ -361,16 +388,16 @@ object FilterJobs {
                             // change needed (a profile, a list already on disk beside it): that
                             // is done now (once, not at every retry), the download when a
                             // network comes.
-                            if (!force && waitingSince(ctx) == 0L) compileNow(ctx, id, readSettings, force = false)
+                            if (!force && waitingSince(ctx) == 0L) compileNow(ctx, show, readSettings, force = false)
                             // "Update now" without a network: the screen says so while it retries,
                             // for at most 30 minutes (backoff 30 s, 1, 2, 4, 8, 16 min); then the
                             // periodic update or the next app open catches up.
                             if (!keepTrying(ctx)) return false
                             waiting = true
-                            publish(id, Progress(UpdatePhase.WAITING_NETWORK))
+                            show(Progress(UpdatePhase.WAITING_NETWORK))
                             return true
                         }
-                        publish(id, Progress(UpdatePhase.CHECKING))
+                        show(Progress(UpdatePhase.CHECKING))
                         val check = when {
                             id == ID_PERIODIC -> FilterUpdater.Check.STALE
                             force -> FilterUpdater.Check.ALL
@@ -379,7 +406,7 @@ object FilterJobs {
                         // New DNS rules are loaded as soon as they are compiled, not after the
                         // page engine.
                         val r = FilterUpdater.update(ctx, readSettings, check, onDns = { if (it) AdusterVpnService.notifyFiltersChanged(ctx, dns = true, web = false) }) { p ->
-                            publish(id, p)
+                            show(p)
                         }
                         if (r.webCompiled) AdusterVpnService.notifyFiltersChanged(ctx, dns = false, web = true)
                         FilterUpdater.noteAppVersion(ctx)
@@ -400,10 +427,14 @@ object FilterJobs {
                 force = again
             }
         } finally {
-            executing -= id
-            if (!waiting) publish(id, null)
-            // A request that arrived between the last check and now is not lost.
-            askedAgain(ctx, id)?.let { f -> if (id == ID_COMPILE) compile(ctx, f) else if (id == ID_NOW) runNow(ctx, f) }
+            // A run started after this one (this one was stopped and ran on) owns the progress
+            // and the requests: it shows and takes them when it ends.
+            if (executing.end(id, turn)) {
+                if (!waiting) publish(id, null)
+                // A request that arrived between the last check and now is not lost.
+                askedAgain(ctx, id)?.let { f -> if (id == ID_COMPILE) compile(ctx, f) else if (id == ID_NOW) runNow(ctx, f) }
+            }
         }
     }
 }
+

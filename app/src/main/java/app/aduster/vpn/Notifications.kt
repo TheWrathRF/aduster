@@ -30,6 +30,8 @@ object Notifications {
     const val ID_REVOKED = 3
     const val ID_LOCKDOWN = 4
     const val ID_STOPPED = 5
+    /** The notices a start of protection takes away: it stopped, or its VPN consent was revoked. */
+    internal val CLEARED_AT_START = intArrayOf(ID_STOPPED, ID_REVOKED)
     private const val CH_PROTECTION = "protection"
     private const val CH_STATUS = "status"
 
@@ -149,7 +151,10 @@ object Notifications {
         ctx.getSystemService(NotificationManager::class.java).notify(ID_STOPPED, n)
     }
 
-    fun cancelStopped(ctx: Context) = ctx.getSystemService(NotificationManager::class.java).cancel(ID_STOPPED)
+    fun cancelStopped(ctx: Context) {
+        val nm = ctx.getSystemService(NotificationManager::class.java)
+        CLEARED_AT_START.forEach { nm.cancel(it) }
+    }
 
     fun showRevoked(ctx: Context) {
         val n = Notification.Builder(ctx, CH_STATUS)

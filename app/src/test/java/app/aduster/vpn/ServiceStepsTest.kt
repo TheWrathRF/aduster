@@ -4,6 +4,8 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 
 class ServiceStepsTest {
     /** Only a shortage that ends in killed processes drops the page engine's caches. */
@@ -67,8 +69,60 @@ class ServiceStepsTest {
      */
     @Test
     fun aFailedStartEndsTheServiceUnlessAnotherStartWaits() {
-        assertTrue(serviceEnds(running = false, startsQueued = 1, ownStart = true))
-        assertFalse(serviceEnds(running = false, startsQueued = 2, ownStart = true))
+        val alone = AtomicInteger(1)
+        assertTrue(endsAfterStop(running = false, startsQueued = alone, ownStart = AtomicBoolean(true)))
+        assertEquals(0, alone.get())
+        val another = AtomicInteger(2)
+        assertFalse(endsAfterStop(running = false, startsQueued = another, ownStart = AtomicBoolean(true)))
+        assertEquals(1, another.get())
+    }
+
+    /**
+     * Any stop in a start's own turn gives the start's place back, not only the stops the start
+     * names as its own: a start that found protection running rebuilt the tunnel, the rebuild
+     * failed and stopped protection, and the card and the sticky service stayed up over a
+     * stopped protection (the start's place still counted as a start on its way).
+     */
+    @Test
+    fun aFailedRebuildInsideAStartEndsTheService() {
+        val queued = AtomicInteger(1)
+        val own = AtomicBoolean(true)
+        assertTrue(endsAfterStop(running = false, startsQueued = queued, ownStart = own))
+        // Given back once: the start's own end does not count it again.
+        assertFalse(own.get())
+        assertEquals(0, queued.get())
+        // No start holds the turn (a stop command, a revoke): nothing to give back.
+        val none = AtomicInteger(0)
+        assertTrue(endsAfterStop(running = false, startsQueued = none, ownStart = null))
+        assertEquals(0, none.get())
+    }
+
+    /**
+     * The screen-on certificate check runs after the tasks queued before it: protection turned
+     * off meanwhile, it must not rebuild anything (a rebuild made a tunnel and a DNS engine
+     * under a protection shown as off), and neither when page filtering is off.
+     */
+    @Test
+    fun aQueuedCertificateCheckActsOnlyOnRunningPageFiltering() {
+        assertFalse(caRecheckChanges(running = false, httpsFiltering = true, trustedNow = true, trustedBefore = false))
+        assertFalse(caRecheckChanges(running = false, httpsFiltering = true, trustedNow = false, trustedBefore = null))
+        assertFalse(caRecheckChanges(running = true, httpsFiltering = false, trustedNow = true, trustedBefore = false))
+        assertTrue(caRecheckChanges(running = true, httpsFiltering = true, trustedNow = true, trustedBefore = false))
+        assertTrue(caRecheckChanges(running = true, httpsFiltering = true, trustedNow = false, trustedBefore = null))
+        assertFalse(caRecheckChanges(running = true, httpsFiltering = true, trustedNow = true, trustedBefore = true))
+    }
+
+    /**
+     * A resume while protection is off (the end-of-pause alarm after the filtering process
+     * ended during a pause) writes nothing to the timeline: a "resumed" entry after the stop hid
+     * Home's note on why protection stopped.
+     */
+    @Test
+    fun aResumeWhileOffIsNotInTheTimeline() {
+        assertFalse(resumeIsLogged(running = false, pausedUntil = 123L))
+        assertFalse(resumeIsLogged(running = false, pausedUntil = Long.MAX_VALUE))
+        assertTrue(resumeIsLogged(running = true, pausedUntil = 123L))
+        assertFalse(resumeIsLogged(running = true, pausedUntil = 0L))
     }
 
     /**

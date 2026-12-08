@@ -40,6 +40,123 @@ object FilterUpdater {
     /** uBO lists pull in sibling files; nesting is limited the same way uBO limits it. */
     private const val MAX_INCLUDE_DEPTH = 3
     /**
+     * Files one list pulls in at most, over every level (uBO's own lists use about 10): a list
+     * naming thousands meant thousands of downloads, files and meta.json entries.
+     */
+    internal const val MAX_INCLUDES = 64
+    /** What one list's parts may hold together on disk. */
+    private const val MAX_INCLUDE_BYTES = 2 * MAX_BYTES
+    private const val MAX_REDIRECTS = 5
+
+    /**
+     * Why a list may not be downloaded from [url] (null: it may). Checked for every address a
+     * download goes to, each redirect's too. Tests serving lists from this computer replace it.
+     */
+    @Volatile
+    internal var refuse: (URL) -> String? = { refusedTarget(it) }
+
+    /**
+     * Lists come over https from public addresses only: an added list's address, or a redirect,
+     * must not reach this phone, its network or a private range (a router's or a printer's page).
+     * A name is resolved and refused if any of its addresses is local; one that does not resolve
+     * is left to fail as a download. (The download resolves the name again: a name whose
+     * answer changes in between is not caught here.)
+     */
+    internal fun refusedTarget(url: URL, lookup: (String) -> List<java.net.InetAddress> = { java.net.InetAddress.getAllByName(it).toList() }): String? {
+        if (!url.protocol.equals("https", ignoreCase = true)) return "refused: not an https address"
+        // Only hosts every reader takes the same way: Android's HTTP stack decodes a
+        // percent-encoded host (`%31%32%37.0.0.1` is 127.0.0.1) and ends it at a backslash
+        // (`127.0.0.1\@lists.example`), where `java.net.URL` sees another host.
+        val authority = url.authority.orEmpty()
+        if (authority.any { it == '\\' || it == '%' || it.code !in 0x21..0x7E }) return REFUSED_HOST
+        val bracketed = url.host.startsWith("[")
+        val host = url.host.removePrefix("[").removeSuffix("]")
+        if (host.isEmpty()) return "refused: no host"
+        if (!bracketed && !PLAIN_HOST.matches(host)) return REFUSED_HOST
+        // Literals are read as they are, never looked up.
+        val addrs = if (host.contains(':') || IPV4_LITERAL.matches(host)) {
+            listOf(runCatching { java.net.InetAddress.getByName(host) }.getOrNull() ?: return "refused: not an address")
+        } else {
+            try {
+                lookup(host)
+            } catch (_: Exception) {
+                return null
+            }
+        }
+        return if (addrs.any(::isLocalAddress)) "refused: a local or private address" else null
+    }
+
+    private val IPV4_LITERAL = Regex("""^\d{1,3}(\.\d{1,3}){3}$""")
+    private val PLAIN_HOST = Regex("""^[A-Za-z0-9.-]+$""")
+    private const val REFUSED_HOST = "refused: not a plain host name"
+
+    /**
+     * Failures the same download cannot get past by trying again soon: a refused address, a
+     * list or its parts too large, a redirect loop. They are not "unreachable" ("Update now"
+     * retried them for 30 minutes), and parts left out for them are not "missing" (downloaded
+     * again at every app open); the hourly check still tries them. [reason] may name a part
+     * first ("part.txt: ...").
+     */
+    internal fun permanentFailure(reason: String?): Boolean =
+        reason != null && (reason.contains(REFUSED_PREFIX) || reason.endsWith(PARTS_TOO_LARGE) || reason.endsWith(LIST_TOO_LARGE) || reason.endsWith(TOO_MANY_REDIRECTS))
+
+    private const val REFUSED_PREFIX = "refused: "
+    private const val LIST_TOO_LARGE = "list larger than 64 MiB"
+    private const val TOO_MANY_REDIRECTS = "too many redirects"
+
+    /**
+     * This device, its network, private, shared and reserved ranges. Not 198.18.0.0/15: some
+     * routers' proxies answer every name from it ("fake IP") and pass the connection on.
+     */
+    internal fun isLocalAddress(a: java.net.InetAddress): Boolean {
+        val b = a.address
+        fun local4(o: ByteArray, at: Int): Boolean {
+            val x = o[at].toInt() and 0xFF
+            val y = o[at + 1].toInt() and 0xFF
+            return x == 0 || x == 10 || x == 127 || x >= 224 ||
+                (x == 169 && y == 254) || (x == 172 && y in 16..31) || (x == 192 && y == 168) ||
+                (x == 100 && y in 64..127) || (x == 192 && y == 0 && (o[at + 2].toInt() and 0xFF) == 0)
+        }
+        if (b.size == 4) return local4(b, 0)
+        if (a.isLoopbackAddress || a.isAnyLocalAddress || a.isLinkLocalAddress || a.isSiteLocalAddress || a.isMulticastAddress) return true
+        fun word(i: Int) = ((b[2 * i].toInt() and 0xFF) shl 8) or (b[2 * i + 1].toInt() and 0xFF)
+        if (word(0) and 0xFE00 == 0xFC00) return true
+        // IPv4 inside IPv6: mapped (::ffff:a.b.c.d), compatible (::a.b.c.d), NAT64's well-known
+        // prefix (64:ff9b::/96) and a network's own NAT64 prefix in 64:ff9b:1::/48 (its /96 form):
+        // judged by the IPv4 address they carry.
+        if ((0 until 5).all { word(it) == 0 } && (word(5) == 0xFFFF || word(5) == 0)) return local4(b, 12)
+        if (word(0) == 0x64 && word(1) == 0xFF9B) return (word(2) == 1 || (2 until 6).all { word(it) == 0 }) && local4(b, 12)
+        return false
+    }
+
+    /**
+     * Opens [url], following up to [MAX_REDIRECTS] redirects by hand: each address is checked by
+     * [refuse] before it is asked ([setup] prepares every request alike). The answer's code is
+     * read; a refused address throws.
+     */
+    private fun connect(url: String, setup: (HttpURLConnection) -> Unit): HttpURLConnection {
+        var target = URL(url)
+        repeat(MAX_REDIRECTS + 1) {
+            refuse(target)?.let { throw IOException(it) }
+            val conn = target.openConnection() as HttpURLConnection
+            val next = try {
+                conn.instanceFollowRedirects = false
+                setup(conn)
+                val code = conn.responseCode
+                val to = if (code in REDIRECTS) conn.getHeaderField("Location") else null
+                to?.let { URL(target, it) } ?: return conn
+            } catch (e: Exception) {
+                conn.disconnect()
+                throw e
+            }
+            conn.disconnect()
+            target = next
+        }
+        throw IOException(TOO_MANY_REDIRECTS)
+    }
+
+    private val REDIRECTS = setOf(301, 302, 303, 307, 308)
+    /**
      * Bumped whenever the native page-filter compiler changes what it produces, so an app
      * update rebuilds the engine even when no list changed.
      */
@@ -163,16 +280,21 @@ object FilterUpdater {
      */
     private fun partMissing(l: FilterList, meta: FilterMeta, store: FilterStore): Boolean {
         val m = meta.lists[l.id] ?: return false
+        // Parts left out for a reason another try soon cannot change wait for the hourly check.
+        if (permanentFailure(m.error)) return false
         var level = m.scan?.includes.orEmpty()
         if (level.isEmpty()) return false
         val base = runCatching { URL(l.url) }.getOrNull() ?: return false
         val dir = store.includes(l.id)
         val seen = HashSet<String>()
+        var parts = 0
         var depth = 0
         while (level.isNotEmpty() && depth < MAX_INCLUDE_DEPTH) {
             val next = mutableListOf<String>()
             for (name in level) {
                 if (!seen.add(name) || runCatching { URL(base, name) }.getOrNull()?.host != base.host) continue
+                // The parts past the limit are never downloaded (see [fetchParts]).
+                if (++parts > MAX_INCLUDES) return false
                 val file = File(dir, name)
                 if (!file.exists()) return true
                 // A part kept without its scan (a failed download of a part stored before) is read.
@@ -353,7 +475,7 @@ object FilterUpdater {
             "update: $all lists, ${changedIds.size} changed $changedIds, ${failed.size} failed in ${lastDone - t0} ms ($total checked); " +
                 "DNS ${if (dnsCompiled) "compiled" else "unchanged"} $dnsMs ms, ready at $dnsReady ms, web ${if (webCompiled) "compiled" else "unchanged"} $webMs ms",
         )
-        return Result(changedIds.size, all - changedIds.size - failedUnchanged, failed, dnsCompiled, webCompiled, checked = total, unreachable = checked.count { it.fetch is Fetch.Failed || it.inc?.unreachable == true })
+        return Result(changedIds.size, all - changedIds.size - failedUnchanged, failed, dnsCompiled, webCompiled, checked = total, unreachable = checked.count { (it.fetch as? Fetch.Failed)?.let { f -> !permanentFailure(f.reason) } == true || it.inc?.unreachable == true })
     }
 
     /** Downloads list [l] and its parts ([prev]: what its last check stored). */
@@ -544,8 +666,12 @@ object FilterUpdater {
     internal fun fetchIncludes(raw: File, dir: File, listUrl: String, prev: Map<String, PartMeta>, now: Long = System.currentTimeMillis()): Includes =
         runBlocking(Dispatchers.IO) { fetchParts(scanFile(raw).includes, dir, listUrl, prev, Limits(), now) }
 
-    /** [fetchIncludes] for the parts [names] a list names; each level's parts download at once. */
-    internal suspend fun fetchParts(names: List<String>, dir: File, listUrl: String, prev: Map<String, PartMeta>, limits: Limits, now: Long): Includes = coroutineScope {
+    /**
+     * [fetchIncludes] for the parts [names] a list names; each level's parts download at once.
+     * [MAX_INCLUDES] parts at most over every level, and [includeBytes] for all of them together
+     * (what a part downloads counts as it streams, a part kept unchanged by its size).
+     */
+    internal suspend fun fetchParts(names: List<String>, dir: File, listUrl: String, prev: Map<String, PartMeta>, limits: Limits, now: Long, includeBytes: Long = MAX_INCLUDE_BYTES): Includes = coroutineScope {
         val base = URL(listUrl)
         val parts = linkedMapOf<String, PartMeta>()
         var changed = false
@@ -553,8 +679,14 @@ object FilterUpdater {
         var unreachable = false
         var level = names
         var depth = 0
-        while (level.isNotEmpty() && depth < MAX_INCLUDE_DEPTH) {
-            val todo = level.distinct().filter { it !in parts }.mapNotNull { name -> URL(base, name).takeIf { it.host == base.host }?.let { name to it } }
+        // Every part asked for once (one that failed too), and the bytes left for them.
+        val asked = HashSet<String>()
+        val left = java.util.concurrent.atomic.AtomicLong(includeBytes)
+        while (level.isNotEmpty() && depth < MAX_INCLUDE_DEPTH && left.get() >= 0) {
+            val named = level.distinct().filter { it !in asked }.mapNotNull { name -> URL(base, name).takeIf { it.host == base.host }?.let { name to it } }
+            val todo = named.take(MAX_INCLUDES - asked.size)
+            if (todo.size < named.size) error = "more than $MAX_INCLUDES included files; the rest were left out"
+            todo.forEach { asked += it.first }
             if (todo.isNotEmpty()) dir.mkdirs()
             val results = todo.map { (name, url) ->
                 async {
@@ -562,7 +694,9 @@ object FilterUpdater {
                     // A stored part without metadata (a catalog URL change, an unreadable meta.json)
                     // is still the good copy: a failed download keeps it.
                     val p = prev[name]?.takeIf { file.exists() } ?: if (file.exists()) PartMeta() else null
-                    val r = limits.run(url.toString()) { fetch(url.toString(), file, p?.etag, p?.lastModified, p?.scan, p?.let { Held(it.heldBack, it.heldRules, it.heldSince) } ?: Held(), now) }
+                    val r = limits.run(url.toString()) { fetch(url.toString(), file, p?.etag, p?.lastModified, p?.scan, p?.let { Held(it.heldBack, it.heldRules, it.heldSince) } ?: Held(), now, left) }
+                    // A part kept as it is still takes its room.
+                    if (r is Fetch.NotModified) left.addAndGet(-file.length())
                     Triple(name, p, r)
                 }
             }.awaitAll()
@@ -581,7 +715,8 @@ object FilterUpdater {
                     }
                     is Fetch.Failed -> {
                         error = "$name: ${r.reason}"
-                        unreachable = true
+                        // Trying again soon cannot help these (see [permanentFailure]).
+                        if (!permanentFailure(r.reason)) unreachable = true
                         if (p != null) parts[name] = p
                     }
                 }
@@ -591,6 +726,7 @@ object FilterUpdater {
             level = next
             depth++
         }
+        if (left.get() < 0) error = PARTS_TOO_LARGE
         // Files the list no longer includes (a download of a concurrent update is left alone).
         dir.listFiles()?.forEach {
             val part = it.name.contains(".part")
@@ -914,22 +1050,19 @@ object FilterUpdater {
      * updates rarely comes twice with the same size), and any shrunk download once hold-backs
      * have lasted 7 days.
      */
-    private fun fetch(url: String, target: File, etag: String?, lastModified: String?, stored: FileScan?, held: Held, now: Long): Fetch {
-        val conn = try {
-            URL(url).openConnection() as HttpURLConnection
-        } catch (e: Exception) {
-            return Fetch.Failed(e.message ?: "bad url")
-        }
+    private fun fetch(url: String, target: File, etag: String?, lastModified: String?, stored: FileScan?, held: Held, now: Long, left: java.util.concurrent.atomic.AtomicLong? = null): Fetch {
         // Unique per download: two updates running at once never write or delete each other's file.
         val tmp = File(target.path + ".part-" + android.os.Process.myPid() + "-" + downloads.incrementAndGet() + "-" + System.nanoTime())
+        var conn: HttpURLConnection? = null
         return try {
-            conn.connectTimeout = 15_000
-            conn.readTimeout = 30_000
-            conn.instanceFollowRedirects = true
-            conn.setRequestProperty("User-Agent", "Aduster/1.0 (Android)")
-            if (target.exists()) {
-                etag?.let { conn.setRequestProperty("If-None-Match", it) }
-                lastModified?.let { conn.setRequestProperty("If-Modified-Since", it) }
+            conn = connect(url) { c ->
+                c.connectTimeout = 15_000
+                c.readTimeout = 30_000
+                c.setRequestProperty("User-Agent", "Aduster/1.0 (Android)")
+                if (target.exists()) {
+                    etag?.let { c.setRequestProperty("If-None-Match", it) }
+                    lastModified?.let { c.setRequestProperty("If-Modified-Since", it) }
+                }
             }
             when (val code = conn.responseCode) {
                 // A stored file whose facts are not known yet (meta.json of an older version) is
@@ -945,7 +1078,9 @@ object FilterUpdater {
                             while (true) {
                                 val n = input.read(buf)
                                 if (n < 0) break
-                                if (scanner.size + n > MAX_BYTES) throw IOException("list larger than 64 MiB")
+                                if (scanner.size + n > MAX_BYTES) throw IOException(LIST_TOO_LARGE)
+                                // The parts of one list together (see [fetchParts]).
+                                if (left != null && left.addAndGet(-n.toLong()) < 0) throw IOException(PARTS_TOO_LARGE)
                                 scanner.feed(buf, n)
                                 out.write(buf, 0, n)
                             }
@@ -986,9 +1121,11 @@ object FilterUpdater {
             tmp.delete()
             Fetch.Failed(e.message ?: e.javaClass.simpleName)
         } finally {
-            conn.disconnect()
+            conn?.disconnect()
         }
     }
+
+    private const val PARTS_TOO_LARGE = "the list's included files are larger than 128 MiB together"
 
     private val downloads = java.util.concurrent.atomic.AtomicLong()
 
@@ -1064,12 +1201,13 @@ object FilterUpdater {
 
     /** A patch's bytes; empty when it is not out yet (204, 404 or an empty answer); null on any other answer or error. */
     private fun patchBody(url: String): ByteArray? {
-        val conn = runCatching { URL(url).openConnection() as HttpURLConnection }.getOrNull() ?: return null
+        var conn: HttpURLConnection? = null
         return try {
-            conn.connectTimeout = 15_000
-            conn.readTimeout = 30_000
-            conn.instanceFollowRedirects = true
-            conn.setRequestProperty("User-Agent", "Aduster/1.0 (Android)")
+            conn = connect(url) { c ->
+                c.connectTimeout = 15_000
+                c.readTimeout = 30_000
+                c.setRequestProperty("User-Agent", "Aduster/1.0 (Android)")
+            }
             when (conn.responseCode) {
                 HttpURLConnection.HTTP_OK -> conn.inputStream.use { s ->
                     val b = s.readNBytes(MAX_PATCH_BYTES + 1)
@@ -1081,7 +1219,7 @@ object FilterUpdater {
         } catch (_: Exception) {
             null
         } finally {
-            conn.disconnect()
+            conn?.disconnect()
         }
     }
 
@@ -1147,7 +1285,8 @@ internal class ListScanner {
 
     private fun endLine() {
         if (state == BANG_LINE) {
-            INCLUDE.matchEntire(bang.toByteArray().decodeToString().trim())?.let { includes += it.groupValues[1] }
+            // One past the limit, so the download can say that some were left out.
+            if (includes.size <= FilterUpdater.MAX_INCLUDES) INCLUDE.matchEntire(bang.toByteArray().decodeToString().trim())?.let { includes += it.groupValues[1] }
         }
         state = START
     }

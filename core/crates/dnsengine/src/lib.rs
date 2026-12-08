@@ -193,8 +193,10 @@ pub struct Shared {
     /// single upstream query.
     pub(crate) lookups: Mutex<std::collections::HashMap<cache::Key, Waiters>>,
     /// The minute each (host, action, app, page) of the proxy was last logged (see
-    /// [`Shared::record`]).
-    log_seen: Mutex<LruCache<LogSeenKey, u64>>,
+    /// [`Shared::record`]), by a keyed 64-bit hash of the four: a lookup copies no text.
+    log_seen: Mutex<LruCache<u64, u64>>,
+    /// The random key of those hashes.
+    log_seen_key: std::collections::hash_map::RandomState,
     /// The current pause's "Resumed" marker is in the log (put there by the first record after
     /// a timed pause ran out, or by the config that ended it).
     resume_logged: AtomicBool,
@@ -204,10 +206,6 @@ pub struct Shared {
     /// Highest stats snapshot number taken; ahead of `stats_writing` while an async write is queued.
     stats_seq: AtomicU64,
 }
-
-/// What the proxy's log de-duplication tells apart: host, action, app and page (a second page's
-/// block of the same host gets its own row, the one the user allows it from).
-type LogSeenKey = (Box<str>, u8, i32, Option<Box<str>>);
 
 /// One stretch without a usable network, recorded as a single event.
 struct Episode {
@@ -343,6 +341,7 @@ impl Shared {
             public_seen: Mutex::new(PublicSeen::new()),
             lookups: Mutex::new(std::collections::HashMap::new()),
             log_seen: Mutex::new(LruCache::new(NonZeroUsize::new(512).unwrap())),
+            log_seen_key: std::collections::hash_map::RandomState::new(),
             resume_logged: AtomicBool::new(false),
             stats_writing: Arc::new(Mutex::new(0)),
             stats_seq: AtomicU64::new(0),
@@ -371,8 +370,11 @@ impl Shared {
         }
         self.cache.lock().resize(config.cache_size);
         self.log.lock().set_capacity(config.log_capacity);
-        self.mark_pause(&self.config.load(), &config);
-        self.config.store(Arc::new(config));
+        // Stored before the markers: the rule watchers it wakes read the new config, and a
+        // record made meanwhile sees the pause it brings.
+        let new = Arc::new(config);
+        let old = self.config.swap(new.clone());
+        self.mark_pause(&old, &new);
     }
 
     /// Puts pause and resume markers into the query log (a pause is then seen as a stretch there,
@@ -833,8 +835,12 @@ impl Shared {
         // exact.
         if proxy_record {
             let minute = now_ms() / 60_000;
+            // Told apart: host, action, app and page (a second page's block of the same host gets
+            // its own row, the one the user allows it from). Two of them with the same hash are
+            // taken for one, and the second's line is not logged that minute; with a random key
+            // that is a 1 in 2^64 chance no page can aim for, and its count stays exact.
+            let k = std::hash::BuildHasher::hash_one(&self.log_seen_key, (name, action as u8, uid, page));
             let mut seen = self.log_seen.lock();
-            let k = (Box::<str>::from(name), action as u8, uid, page.map(Box::<str>::from));
             if seen.get(&k) == Some(&minute) {
                 drop(seen);
                 if persist {
@@ -1435,6 +1441,30 @@ mod tests {
         let kinds: Vec<&str> = log.iter().map(|e| e["a"].as_str().unwrap()).collect();
         assert_eq!(kinds, ["Paused", "Resumed", "Resumed"]);
         assert_eq!(log[2]["t"].as_u64(), Some(now - 5000));
+    }
+
+    /// A pause wakes the proxy's rule watchers only once the new config is in place: a watcher
+    /// woken by it reads the pause, not the config it replaced. Holding the watch's value keeps
+    /// the wake-up from being sent, so whatever config is stored while it waits is what a woken
+    /// watcher would read; the bounded wait only ends a failing run.
+    #[test]
+    fn rules_watchers_woken_by_a_pause_read_the_new_config() {
+        let s = Shared::new(Config::default());
+        let rx = s.rules_watch.subscribe();
+        let held = s.rules_watch.borrow();
+        let setter = {
+            let s = s.clone();
+            std::thread::spawn(move || s.set_config(Config { paused_until_ms: u64::MAX, ..Config::default() }))
+        };
+        let t0 = std::time::Instant::now();
+        while !s.config.load().paused() && t0.elapsed() < std::time::Duration::from_secs(10) {
+            std::thread::yield_now();
+        }
+        assert!(s.config.load().paused(), "the rule watchers were woken before the new config was stored");
+        drop(held);
+        setter.join().unwrap();
+        assert!(rx.has_changed().unwrap(), "the pause woke no watcher");
+        assert!(!s.filtering_active(&s.config.load()));
     }
 
     /// The markers follow the boot clock as the pause does: a wall time already past a running

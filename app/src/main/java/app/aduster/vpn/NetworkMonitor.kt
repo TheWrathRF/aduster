@@ -14,6 +14,32 @@ import java.net.Inet6Address
 import java.net.InetAddress
 
 /**
+ * What a monitor tells the engine about the network: each change once, and nothing after [stop].
+ * A callback the system posted to the main thread before the monitor was unregistered still runs
+ * afterwards: a late loss from a stopped monitor wiped the network the next monitor had just
+ * given, and that one does not repeat it.
+ */
+internal class NetworkFeed(private val send: (dns: String, v4: Boolean, v6: Boolean, handle: Long, domains: String, label: String) -> Unit) {
+    private var last: String? = null
+    private var stopped = false
+
+    @Synchronized
+    fun push(dns: String, v4: Boolean, v6: Boolean, handle: Long, domains: String, label: String) {
+        if (stopped) return
+        val key = "$dns|$v4|$v6|$handle|$domains|$label"
+        if (key != last) {
+            last = key
+            send(dns, v4, v6, handle, domains, label)
+        }
+    }
+
+    @Synchronized
+    fun stop() {
+        stopped = true
+    }
+}
+
+/**
  * Tracks the best physical (non-VPN) network and feeds its resolvers to the engine.
  *
  * The default-network callback cannot be used: for the VPN owner, some vendor builds (Xiaomi's)
@@ -22,8 +48,7 @@ import java.net.InetAddress
  */
 class NetworkMonitor(context: Context) : ConnectivityManager.NetworkCallback() {
     private val cm = context.getSystemService(ConnectivityManager::class.java)
-    @Volatile
-    private var lastDns: String? = null
+    private val feed = NetworkFeed(NativeCore::nativeSetNetwork)
     @Volatile
     private var current: Network? = null
 
@@ -62,6 +87,7 @@ class NetworkMonitor(context: Context) : ConnectivityManager.NetworkCallback() {
     }
 
     fun stop() {
+        feed.stop()
         try {
             cm.unregisterNetworkCallback(this)
         } catch (_: IllegalArgumentException) {
@@ -154,11 +180,7 @@ class NetworkMonitor(context: Context) : ConnectivityManager.NetworkCallback() {
         }
     }
 
-    private fun push(dns: String, v4: Boolean = true, v6: Boolean = true, handle: Long, domains: String = "", label: String = "") {
-        val key = "$dns|$v4|$v6|$handle|$domains|$label"
-        if (key != lastDns) {
-            lastDns = key
-            NativeCore.nativeSetNetwork(dns, v4, v6, handle, domains, label)
-        }
-    }
+    private fun push(dns: String, v4: Boolean = true, v6: Boolean = true, handle: Long, domains: String = "", label: String = "") =
+        feed.push(dns, v4, v6, handle, domains, label)
 }
+

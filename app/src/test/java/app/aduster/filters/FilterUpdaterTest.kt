@@ -12,6 +12,12 @@ import java.nio.file.Files
 
 /** List downloads against a local HTTP server, no Android runtime needed. */
 class FilterUpdaterTest {
+    /** These tests serve lists from this computer, which the app refuses as a local address. */
+    @org.junit.Before
+    fun allowTheLocalServer() {
+        FilterUpdater.refuse = { null }
+    }
+
     /**
      * A part pulled in with `!#include` that its maintainer cut below half is held back once, and
      * the second identical download is accepted rather than refused on every update.

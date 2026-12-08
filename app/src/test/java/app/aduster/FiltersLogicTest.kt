@@ -53,6 +53,12 @@ import java.util.Collections
 
 /** Pure logic tests for Filters header, phased update progress, Fix a site, copy fixes and separators. */
 class FiltersLogicTest {
+    /** One test serves lists from this computer, which the app refuses as a local address. */
+    @org.junit.Before
+    fun allowTheLocalServer() {
+        app.aduster.filters.FilterUpdater.refuse = { null }
+    }
+
     private val english = Device(listOf("en"), "Google")
 
     @Test
