@@ -40,6 +40,22 @@ internal class NetworkFeed(private val send: (dns: String, v4: Boolean, v6: Bool
 }
 
 /**
+ * Whether Private DNS is in strict mode, for Diagnostics and Home: what the running monitor
+ * read from its network ([monitored], null while protection is off), else what the system says
+ * now ([system]): strict Private DNS sends queries around the tunnel whether or not protection
+ * runs, and Diagnostics must not show "Off" while it is stopped.
+ */
+internal fun privateDnsStrictOf(monitored: Boolean?, system: () -> Boolean): Boolean = monitored ?: system()
+
+/** Private DNS set to a strict hostname, or the active network's link having one: works while protection is off. */
+internal fun systemPrivateDnsStrict(ctx: Context): Boolean = runCatching {
+    android.provider.Settings.Global.getString(ctx.contentResolver, "private_dns_mode") == "hostname" ||
+        ctx.getSystemService(ConnectivityManager::class.java)?.let { cm ->
+            cm.getLinkProperties(cm.activeNetwork)?.privateDnsServerName != null
+        } == true
+}.getOrDefault(false)
+
+/**
  * Tracks the best physical (non-VPN) network and feeds its resolvers to the engine.
  *
  * The default-network callback cannot be used: for the VPN owner, some vendor builds (Xiaomi's)

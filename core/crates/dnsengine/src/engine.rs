@@ -439,18 +439,33 @@ async fn forward<W: TunWrite>(ctx: Rc<Ctx<W>>, key: Key, raw: Vec<u8>) {
     let asked_on = shared.answer_generation.load(std::sync::atomic::Ordering::Acquire);
     // One upstream query per name for both paths: a lookup the HTTPS filter has in flight for
     // this name is joined, and one made here is joined by it.
-    let result = match crate::resolve::coalesce(&shared, &key) {
-        crate::resolve::Coalesce::Wait(rx) => match rx.await {
-            Ok(Ok(r)) => Ok(r),
-            Ok(Err(e)) => Err(std::io::Error::other(e)),
-            Err(_) => Err(std::io::Error::other("lookup abandoned")),
-        },
+    // `kept`: the answer's facts, when it was kept (cached, noted) before the lookups that joined
+    // this one were released.
+    let (result, kept) = match crate::resolve::coalesce(&shared, &key) {
+        crate::resolve::Coalesce::Wait(rx) => (
+            match rx.await {
+                Ok(Ok(r)) => Ok(r),
+                Ok(Err(e)) => Err(std::io::Error::other(e)),
+                Err(_) => Err(std::io::Error::other("lookup abandoned")),
+            },
+            None,
+        ),
         crate::resolve::Coalesce::Lead(mut lead) => {
             // Waited for: an app's query (a background refresh has none) or a joined lookup.
             let waited = || ctx.inflight.borrow().get(&key).is_some_and(|w| !w.is_empty()) || lead.joined();
             let r = shared.upstream_exchange(&raw, waited).await;
+            // Kept before `lead` goes (its drop releases the HTTPS filter's lookups that joined,
+            // on another thread): one that asks again at once finds the answer in the cache and
+            // its name known to the rebinding guard, instead of asking upstream a second time.
+            let kept = match &r {
+                Ok(resp) if !matches!(dns::rcode_of(resp), dns::RCODE_SERVFAIL | dns::RCODE_REFUSED) => dns::inspect(resp),
+                _ => None,
+            };
+            if let (Ok(resp), Some(info)) = (&r, &kept) {
+                shared.keep_answer(asked_on, &key, resp, info);
+            }
             lead.done(&r);
-            r
+            (r, kept)
         }
     };
     let waiters = ctx.inflight.borrow_mut().remove(&key).unwrap_or_default();
@@ -503,14 +518,20 @@ async fn forward<W: TunWrite>(ctx: Rc<Ctx<W>>, key: Key, raw: Vec<u8>) {
         return;
     }
     let Ok(resp) = result else { return };
-    let info = dns::inspect(&resp);
     // Cached before the CNAME check: an answer aliasing a blocked tracker is then answered
     // (blocked) from the cache next time instead of being asked upstream again; every cache
     // hit is checked against the current rules.
-    if let Some(info) = &info {
-        // As the HTTPS filter's own lookups do: it may join this one (the rebinding guard).
-        shared.keep_answer(asked_on, &key, &resp, info);
-    }
+    let info = match kept {
+        Some(info) => Some(info),
+        None => {
+            let info = dns::inspect(&resp);
+            if let Some(info) = &info {
+                // As the HTTPS filter's own lookups do: it may join this one (the rebinding guard).
+                shared.keep_answer(asked_on, &key, &resp, info);
+            }
+            info
+        }
+    };
 
     // CNAME cloaking: a first-party name that aliases to a blocked tracker (not checked for a
     // name an allow rule matched).
@@ -743,6 +764,61 @@ mod tests {
         out.0.borrow().iter().filter_map(|p| answer(p)).collect()
     }
 
+    /// A lookup of the HTTPS filter that joined an app's query is released only once the answer
+    /// is kept: it runs on another thread, and asking again at once must find the answer in the
+    /// cache (here the cache is held shut: the answer cannot be kept, so nobody is released yet).
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn a_joined_lookup_is_released_after_the_answer_is_kept() {
+        let server = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let up = server.local_addr().unwrap();
+        let asked = Arc::new(Notify::new());
+        let go = Arc::new(Notify::new());
+        {
+            let (server, asked, go) = (server.clone(), asked.clone(), go.clone());
+            tokio::spawn(async move {
+                let mut buf = [0u8; 512];
+                let (n, from) = server.recv_from(&mut buf).await.unwrap();
+                asked.notify_one();
+                go.notified().await;
+                let q = dns::parse_query(&buf[..n]).unwrap();
+                let mut r = dns::blocked_response(&buf[..n], &q, dns::BlockMode::NullIp, 300);
+                let l = r.len();
+                let at = if q.edns { l - 11 - 4 } else { l - 4 };
+                r[at..at + 4].copy_from_slice(&[203, 0, 113, 7]);
+                server.send_to(&r, from).await.unwrap();
+            });
+        }
+        let shared = shared_with(up);
+        // The loop on its own thread, as in the app: the HTTPS filter's runtime is another.
+        let (tx, rx) = mpsc::unbounded_channel();
+        let stop = Arc::new(Notify::new());
+        let engine = {
+            let (shared, stop) = (shared.clone(), stop.clone());
+            std::thread::spawn(move || {
+                let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+                let local = tokio::task::LocalSet::new();
+                local.block_on(&rt, serve(shared, ChanReader(rx), VecWriter::default(), stop)).unwrap();
+            })
+        };
+        tx.send(query_packet(1, "both.test", 53)).unwrap();
+        // The resolver has the query: the app's lookup leads, and the filter's joins it.
+        asked.notified().await;
+        let key = Key { name: "both.test".into(), qtype: dns::TYPE_A, qclass: dns::CLASS_IN, do_bit: false };
+        let crate::resolve::Coalesce::Wait(mut joined) = crate::resolve::coalesce(&shared, &key) else { panic!("the app's lookup was not in flight") };
+        let shut = shared.cache.lock();
+        go.notify_one();
+        let early = tokio::time::timeout(Duration::from_millis(300), &mut joined).await;
+        assert!(early.is_err(), "released before the answer was kept");
+        drop(shut);
+        assert!(joined.await.unwrap().is_ok());
+        assert!(shared.cache.lock().ttl_of(&key).is_some(), "released, but the answer is not in the cache");
+        assert!(shared.saw_public_recently("both.test"), "released, but the rebinding guard does not know the name");
+        stop.notify_one();
+        drop(tx);
+        engine.join().unwrap();
+    }
+
     /// Apps waiting on one upstream answer all get it when it arrives, even while their app
     /// lookups queue up behind each other (a busy system server); the log still names them.
     #[tokio::test]
@@ -934,7 +1010,7 @@ mod tests {
         let (up, hits) = fake_resolver_with(0, [10, 1, 2, 3]).await;
         let doh = crate::UpstreamConfig::Doh { url: "https://dns.test/dns-query".into(), bootstrap: vec!["192.0.2.1".parse().unwrap()] };
         let shared = Shared::new(Config { resolve_uids: false, upstream: doh, ..Config::default() });
-        shared.set_network_info("Wi-Fi · campus.test", vec!["campus.test".into()]);
+        shared.set_network_info("Wi-Fi campus.test", vec!["campus.test".into()]);
         shared.set_network(vec![up], true, false, 1);
         let t0 = Instant::now();
         let got = run_loop(shared.clone(), vec![query_packet(1, "lms.campus.test", 53), query_packet(2, "5.1.168.192.in-addr.arpa", 53)], 2).await;
@@ -964,10 +1040,10 @@ mod tests {
         let (up, hits) = fake_resolver_with(0, [10, 1, 2, 3]).await;
         let doh = crate::UpstreamConfig::Doh { url: "https://dns.test/dns-query".into(), bootstrap: vec!["192.0.2.1".parse().unwrap()] };
         let shared = Shared::new(Config { resolve_uids: false, upstream: doh, ..Config::default() });
-        shared.set_network_info("Wi-Fi · home", vec![]);
+        shared.set_network_info("Wi-Fi home", vec![]);
         shared.set_network(vec![up], true, false, 1);
         cache_answer(&shared, "lms.campus.test", 300);
-        shared.set_network_info("Wi-Fi · campus.test", vec!["campus.test".into()]);
+        shared.set_network_info("Wi-Fi campus.test", vec!["campus.test".into()]);
         shared.set_network(vec![up], true, false, 2);
         let got = crate::resolve_with(&shared, "lms.campus.test", false).await.unwrap();
         assert_eq!(got.addrs, vec!["10.1.2.3".parse::<IpAddr>().unwrap()]);

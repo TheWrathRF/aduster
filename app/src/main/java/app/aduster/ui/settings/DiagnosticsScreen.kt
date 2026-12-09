@@ -285,7 +285,7 @@ fun DiagnosticsScreen(vm: MainViewModel, onBack: () -> Unit) {
                         onClick = {
                             scope.launch {
                                 val share = withContext(Dispatchers.IO) { vm.saveReport()?.let { app.aduster.vpn.Reports.shareIntent(ctx, it) } }
-                                if (share != null) ctx.startActivity(share)
+                                if (share != null) runCatching { ctx.startActivity(share) }
                                 else Toast.makeText(ctx, "Could not save the report", Toast.LENGTH_SHORT).show()
                             }
                         },

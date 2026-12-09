@@ -167,6 +167,41 @@ fn badfilter_meets_its_rule_in_every_written_form() {
     assert!(f.check("kept.ua").blocked());
 }
 
+/// A `$badfilter` of a regex with `\D` does not disable the rule with `\d`, and the other way
+/// round; the same regex in other capitals still does.
+#[test]
+fn badfilter_of_a_regex_keeps_its_escapes() {
+    let f = filters(&[("a", "/^a\\d+\\.test$/\n/^b\\D+\\.test$/"), ("b", "/^a\\D+\\.test$/$badfilter\n/^B\\d+\\.TEST$/$badfilter")], "");
+    assert!(f.check("a123.test").blocked(), "disabled by the rule with the other escape");
+    assert!(f.check("bxyz.test").blocked(), "disabled by the rule with the other escape");
+    let f = filters(&[("a", "/^a\\d+\\.test$/"), ("b", "/^A\\d+\\.TEST$/$badfilter")], "");
+    assert!(!f.check("a123.test").blocked(), "the same regex in other capitals meets its rule");
+}
+
+/// POSIX classes work in a hostname regex of a list and of the user's rules.
+#[test]
+fn posix_classes_in_hostname_regexes() {
+    let f = filters(&[("a", "/^a\\.[[:xdigit:]]{8}\\.test$/")], "/^ad[[:digit:]]+\\.example\\.com$/");
+    assert!(f.check("a.0123abcd.test").blocked());
+    assert!(!f.check("a.0123abcz.test").blocked());
+    assert!(f.check("ad42.example.com").blocked());
+    assert!(!f.check("adx.example.com").blocked());
+    assert!(validate("/^ad[[:digit:]]+\\.example\\.com$/").is_empty());
+}
+
+/// A regex is accepted when the matcher can build it as it runs it (no capture slots): one whose
+/// groups only just fit without them is not called too large by the check at compile time.
+#[test]
+fn a_regex_the_matcher_can_run_is_not_called_too_large() {
+    let big = "/^(a|b){100000}\\.ads\\.test$/";
+    assert!(validate(big).is_empty(), "{:?}", validate(big));
+    let (bytes, stats) = compile(&[Source { name: "l", text: big, user: false, allow: false }]);
+    assert_eq!((stats.regex, stats.unsupported), (1, 0));
+    let f = Filters { lists: Table::from_bytes(bytes).unwrap(), user: Table::empty() };
+    assert!(!f.check("x.ads.test").blocked());
+    assert!(validate("/^(a|b){900000}\\.ads\\.test$/").iter().any(|(_, why)| why.contains("too large")));
+}
+
 #[test]
 fn describe_hit() {
     let f = filters(&[("hagezi", "||doubleclick.net^")], "");

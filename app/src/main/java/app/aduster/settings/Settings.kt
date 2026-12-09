@@ -130,8 +130,29 @@ val UI_ONLY_FIELDS = setOf(
 /** Custom list ids are path parts of the list files: only the form the app makes. */
 private val CUSTOM_ID = Regex("^custom-[0-9a-f]{8}$")
 
-/** A list the add dialog would accept: an https address and a name (an edited backup could name http:// or file:// ones). */
-fun CustomList.addable(): Boolean = url.trim().startsWith("https://", ignoreCase = true) && name.isNotBlank()
+/** An https address with a host (the scheme in any case, as an edited backup may hold it). */
+fun isHttpsListUrl(url: String): Boolean = url.trim().none { it.isWhitespace() } && hasListHost(url)
+
+/**
+ * An https address whose host is named: what is left of the authority after the user info and the
+ * port is not empty. A space may follow the host (in the path or query); one in the authority
+ * means there is no address.
+ */
+private fun hasListHost(url: String): Boolean {
+    val t = url.trim()
+    if (!t.startsWith("https://", ignoreCase = true)) return false
+    val authority = t.substring("https://".length).takeWhile { it != '/' && it != '\\' && it != '?' && it != '#' }
+    if (authority.any { it.isWhitespace() }) return false
+    val hostPort = authority.substringAfterLast('@')
+    return if (hostPort.startsWith("[")) hostPort.substring(1).substringBefore(']', "").isNotEmpty() else hostPort.substringBefore(':').isNotEmpty()
+}
+
+/**
+ * A list an import keeps: an https address with a host and a name (an edited backup could name
+ * http:// or file:// ones). A space in the path is let through: the add dialog took such an
+ * address before, and the list is the user's own.
+ */
+fun CustomList.addable(): Boolean = hasListHost(url) && name.isNotBlank()
 
 /**
  * The settings as read or imported, made safe to use: custom lists whose id the app could not

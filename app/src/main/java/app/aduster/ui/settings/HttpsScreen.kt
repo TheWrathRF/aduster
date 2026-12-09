@@ -165,7 +165,7 @@ fun HttpsScreen(vm: MainViewModel, onBack: () -> Unit) {
                 Text(installStep(savedAs), style = Type.body, color = p.text)
                 Spacer(Modifier.height(16.dp))
                 PillButton("Open Settings", Modifier.fillMaxWidth()) {
-                    ctx.startActivity(Intent(AndroidSettings.ACTION_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                    runCatching { ctx.startActivity(Intent(AndroidSettings.ACTION_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) }
                 }
             }
 

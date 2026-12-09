@@ -15,9 +15,11 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.rememberUpdatedState
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
@@ -64,10 +66,15 @@ fun AppsScreen(vm: MainViewModel, onBack: () -> Unit) {
         if (excluded == null) excluded = vm.storedSettings().excludedApps.also { opened = it; saved = it }
     }
     val current = excluded ?: emptySet()
+    val scope = rememberCoroutineScope()
     fun flush() {
         val want = exclusionsToSave(excluded, saved) ?: return
+        val before = saved
+        // Marked saved at once (the three triggers below must not each write it), taken back when
+        // the write failed: the next change or leaving the screen writes it again.
         saved = want
-        vm.update { it.copy(excludedApps = want) }
+        val write = vm.update { it.copy(excludedApps = want) }
+        scope.launch { saved = exclusionsSavedAfter(saved, want, before, write.await()) }
     }
     LaunchedEffect(excluded) {
         if (excluded == null) return@LaunchedEffect
@@ -134,9 +141,17 @@ fun AppsScreen(vm: MainViewModel, onBack: () -> Unit) {
 internal fun exclusionsToSave(edited: Set<String>?, saved: Set<String>?): Set<String>? =
     edited?.takeIf { saved != null && it != saved }
 
+/**
+ * What counts as saved once a write of [want] ended: [want] when [written], else what was saved
+ * [before]. Only while [now] (the mark as the screen holds it) is still that write's own: a newer
+ * write took over the mark when it started, and an older one ending late must not set it back.
+ */
+internal fun exclusionsSavedAfter(now: Set<String>?, want: Set<String>, before: Set<String>?, written: Boolean): Set<String>? =
+    if (now != want) now else if (written) want else before
+
 /** A set of package names in the saved state, as a list (null: not read yet, nothing saved). */
 private val NullableSetSaver = androidx.compose.runtime.saveable.Saver<Set<String>?, ArrayList<String>>(
-    save = { it?.let(::ArrayList) },
+    save = { it?.let { s -> ArrayList(s) } },
     restore = { it.toSet() },
 )
 

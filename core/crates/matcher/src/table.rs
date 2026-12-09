@@ -19,6 +19,7 @@ use crate::regex_set::ClassRegex;
 use crate::{Class, Hit, HitKind};
 use memmap2::Mmap;
 use regex_automata::meta::Regex;
+use regex_automata::nfa::thompson::WhichCaptures;
 use std::fs::File;
 use std::path::Path;
 use xxhash_rust::xxh3::{xxh3_64, xxh3_64_with_seed};
@@ -293,10 +294,14 @@ fn rd_u32(b: &[u8], o: usize) -> u32 {
     u32::from_le_bytes(b[o..o + 4].try_into().unwrap())
 }
 
+/// Builds `patterns` to see whether they can be: the same syntax as the matcher runs them with
+/// and the same size limit without capture slots, but none of the search engines it would add
+/// (the check only wants to know the pattern builds; with them it took about four times as long
+/// for the rules of a real list, and counted capture slots against the size limit).
 pub(crate) fn build_regex(patterns: &[&str]) -> Result<Regex, TableError> {
     Regex::builder()
         .syntax(regex_automata::util::syntax::Config::new().unicode(false).utf8(false).case_insensitive(true))
-        .configure(Regex::config().utf8_empty(false))
+        .configure(Regex::config().utf8_empty(false).which_captures(WhichCaptures::None).hybrid(false).dfa(false).onepass(false).auto_prefilter(false))
         .build_many(patterns)
         .map_err(|e| TableError::Regex(e.to_string()))
 }

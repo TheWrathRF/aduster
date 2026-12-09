@@ -76,6 +76,7 @@ import androidx.lifecycle.viewModelScope
 import app.aduster.ui.LogItem
 import app.aduster.ui.MainViewModel
 import app.aduster.ui.QueryAction
+import app.aduster.settings.Settings
 import app.aduster.ui.SiteCheck
 import app.aduster.ui.appName
 import app.aduster.ui.clock
@@ -717,6 +718,14 @@ private fun Empty(title: String, detail: String? = null) {
 internal fun proxySiteOf(r: LogLine.Query, browsers: Set<Int>): String? =
     if (r.entries.any { it.qtype == 0 && (it.action == QueryAction.FILTERED || it.uid in browsers) }) r.e.page ?: r.e.name else null
 
+/**
+ * Whether Log Details offers "Never decrypt" for [site]: only while page filtering runs (the page
+ * engine answered [check], and it is not paused) and [check] does not already skip the site as a
+ * sensitive one, and the user's own list does not hold it.
+ */
+internal fun offersNeverDecrypt(site: String?, s: Settings, check: SiteCheck?, userExcluded: Boolean): Boolean =
+    site != null && s.httpsFiltering && check != null && check.filteringActive && !userExcluded && check.reasons.none { it.kind == "never_decrypt" }
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun Details(r: LogLine.Query, app: String, vm: MainViewModel, onOnlyApp: () -> Unit, onChanged: (String, Deferred<Boolean>, () -> Unit) -> Unit, onDismiss: () -> Unit) {
@@ -803,7 +812,7 @@ private fun Details(r: LogLine.Query, app: String, vm: MainViewModel, onOnlyApp:
             // What the page filter saw: its site can be left undecrypted (Page filtering › Never decrypted).
             // The row's site as the page filter saw it, also when its lookup and connection are one row.
             val site = proxySite
-            if (site != null && !vm.userExcludes(site, s)) {
+            if (site != null && offersNeverDecrypt(site, s, siteCheck, vm.userExcludes(site, s))) {
                 TextAction("Never decrypt $site", color = p.muted) {
                     Haptics.confirm(view)
                     val saved = vm.update { it.copy(httpsExclusions = (it.httpsExclusions.trim() + "\n" + site).trim()) }

@@ -61,6 +61,7 @@ import app.aduster.https.HttpsConfig
 import app.aduster.settings.CustomList
 import app.aduster.settings.DeviceProfile
 import app.aduster.settings.Settings
+import app.aduster.settings.isHttpsListUrl
 import app.aduster.ui.DomainCheck
 import app.aduster.ui.MainViewModel
 import app.aduster.ui.SiteCheck
@@ -603,6 +604,12 @@ private fun FixSiteSection(
 
 internal const val NOT_A_SITE_HINT = "Enter a domain like example.com"
 
+internal const val BAD_LIST_URL_HINT = "Enter a full https:// address"
+
+/** Whether the list address field shows [BAD_LIST_URL_HINT]: not while what is typed can still become "https://". */
+internal fun listUrlHint(url: String): Boolean =
+    url.isNotBlank() && !isHttpsListUrl(url) && !"https://".startsWith(url.trim(), ignoreCase = true)
+
 /** What Fix a site does with its field once the typing pauses. */
 internal enum class SiteCheckStep {
     /** Nothing typed: no card. */
@@ -628,7 +635,7 @@ internal enum class SiteCheckStep {
 internal fun fixSiteHost(input: String): String? {
     UserRules.siteHost(input)?.let { return it }
     val t = input.trim()
-    val name = t.substringAfter("://", t).substringBefore('/').substringBefore('?').substringBefore('#').substringAfterLast('@').substringBefore(':')
+    val name = UserRules.authorityOf(t.substringAfter("://", t)).substringAfterLast('@').substringBefore(':')
     val ascii = runCatching { java.net.IDN.toASCII(name) }.getOrNull() ?: return null
     return UserRules.siteHost(ascii)
 }
@@ -684,9 +691,13 @@ internal fun listDetail(m: ListMeta, now: Long = System.currentTimeMillis()): St
     return if (m.error != null) "$rules, update failed: ${m.error}" else "$rules, $when_"
 }
 
+/** The second line of a list's row: its count and age once it has rules (hostname rules the DNS layer covers count), else what it is. */
+internal fun listToggleDetail(l: FilterList, m: ListMeta?, enabled: Boolean, now: Long = System.currentTimeMillis()): String =
+    if (enabled && m != null && (m.rules + m.dnsCovered > 0 || m.error != null)) listDetail(m, now) else l.summary
+
 @Composable
 private fun ListToggle(l: FilterList, m: ListMeta?, enabled: Boolean, onChange: (Boolean) -> Unit) {
-    val detail = if (enabled && m != null && (m.rules > 0 || m.error != null)) listDetail(m) else l.summary
+    val detail = listToggleDetail(l, m, enabled)
     if (FilterCatalog.followsSetting(l)) {
         // On exactly when Settings › Block DNS bypass is (no switch of its own).
         ListRow(l.name, if (enabled) detail else "Follows Block DNS bypass in Settings") { ValueText(if (enabled) "On" else "Off") }
@@ -703,7 +714,8 @@ private fun AddListDialog(known: Set<String>, onDismiss: () -> Unit, onAdd: (Str
     var web by remember { mutableStateOf(0) }
     // The same list twice would be downloaded and compiled twice.
     val duplicate = url.trim().lowercase() in known
-    val valid = url.trim().startsWith("https://") && name.isNotBlank() && !duplicate
+    val badUrl = listUrlHint(url)
+    val valid = isHttpsListUrl(url) && name.isNotBlank() && !duplicate
     AdDialog(
         "Add a list",
         onDismiss = onDismiss,
@@ -713,8 +725,9 @@ private fun AddListDialog(known: Set<String>, onDismiss: () -> Unit, onAdd: (Str
     ) {
         InputField(name, { name = it }, "Name", Modifier.fillMaxWidth(), label = "List name", color = p.bg)
         Spacer(Modifier.height(10.dp))
-        InputField(url, { url = it }, "https://…", Modifier.fillMaxWidth(), label = "List address", error = duplicate, color = p.bg)
+        InputField(url, { url = it }, "https://…", Modifier.fillMaxWidth(), label = "List address", error = duplicate || badUrl, color = p.bg)
         if (duplicate) Text("This list is already added", style = Type.small, color = p.warn, modifier = Modifier.padding(start = 18.dp, top = 6.dp))
+        else if (badUrl) Text(BAD_LIST_URL_HINT, style = Type.small, color = p.warn, modifier = Modifier.padding(start = 18.dp, top = 6.dp))
         // A list for web pages is of no use in a build without the page engine. The same names
         // as the views it will show under.
         if (HttpsConfig.available) {

@@ -125,6 +125,73 @@ class UiLogicTest {
     }
 
     @Test
+    fun oneEntryWithoutASequenceDoesNotZeroTheBatch() {
+        // An entry with no "s" is skipped by the max, not fatal for it: the Log would otherwise
+        // poll the same page again and again.
+        val json = """[{"s":1,"t":5,"n":"a.example"},{"t":6,"n":"no-seq.example"},{"s":5,"t":7,"n":"b.example"}]"""
+        assertEquals(5L, LogItem.maxSeq(json))
+        val batch = LogItem.parseBatch(json)
+        assertEquals(5L, batch.top)
+        assertEquals(listOf(1L, 5L), batch.items.map { it.seq })
+        assertEquals(0L, LogItem.parseBatch("not json").top)
+        assertEquals(emptyList<LogItem>(), LogItem.parseBatch("[]").items)
+    }
+
+    @Test
+    fun aKeptCopyOfTheSettingsIsDiscardedWithItsFile() {
+        // "Undo import" lives for one app session: a copy left by an earlier process is removed,
+        // and removing it when there is none is not an error.
+        val dir = java.nio.file.Files.createTempDirectory("aduster-undo").toFile()
+        try {
+            val f = java.io.File(dir, SettingsBackup.BEFORE_IMPORT)
+            f.writeText("{}")
+            SettingsBackup.discardPrevious(dir)
+            assertFalse(f.exists())
+            SettingsBackup.discardPrevious(dir)
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    /**
+     * A second import that fails leaves the first one's kept copy and its undo as they were; one
+     * that is applied replaces the copy; one that is applied with no copy to keep takes the
+     * old copy away (it would undo the wrong import).
+     */
+    @Test
+    fun aFailedImportLeavesTheKeptCopyOfTheLastOne() = kotlinx.coroutines.runBlocking {
+        val dir = java.nio.file.Files.createTempDirectory("aduster-undo").toFile()
+        try {
+            val f = java.io.File(dir, SettingsBackup.BEFORE_IMPORT)
+            val first = Settings(userRules = "first")
+            val second = Settings(userRules = "second")
+            assertEquals(true, SettingsBackup.applyKeepingCopy(dir, first) { true })
+            assertEquals(first, SettingsBackup.restore(f.readText()))
+            assertNull(SettingsBackup.applyKeepingCopy(dir, second) { false })
+            assertEquals("the failed import took the first one's copy", first, f.takeIf { it.exists() }?.let { SettingsBackup.restore(it.readText()) })
+            assertEquals(true, SettingsBackup.applyKeepingCopy(dir, second) { true })
+            assertEquals(second, SettingsBackup.restore(f.readText()))
+            assertEquals(listOf(SettingsBackup.BEFORE_IMPORT), dir.list()!!.toList())
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    /**
+     * An imported list address may hold a space after the host (the add dialog took such an
+     * address before); what names no host, or holds a space in it, is left out.
+     */
+    @Test
+    fun importedListsKeepASpaceInThePathButNeedAHost() {
+        fun list(n: Int, url: String) = app.aduster.settings.CustomList("custom-0000001$n", "L$n", url)
+        val spaced = list(1, "https://lists.example/my list.txt")
+        val ok = list(2, "https://lists.example:8443/b.txt")
+        val lists = listOf(spaced, ok, list(3, "https://:443/c.txt"), list(4, "https://user:@:443/d.txt"), list(5, "https://lists example/e.txt"), list(6, "https://[]/f.txt"))
+        val read = SettingsBackup.read(SettingsBackup.encode(Settings(customLists = lists)), Settings()) as SettingsBackup.Read.Ok
+        assertEquals(listOf(spaced, ok), read.preview.settings.customLists)
+    }
+
+    @Test
     fun historySlotsKeepGaps() {
         // All slots ending at today; missing days before or in between are empty slots.
         val slots = historySlots(listOf(DayStat(95, 10, 1), DayStat(98, 20, 2)), DayStat(100, 5, 1), slots = 7)
@@ -1127,6 +1194,8 @@ class UiLogicTest {
         assertNull("an IPv4 part only at the end", h("1.2.3.4::"))
         assertNull(h("fe80:1.2.3.4::"))
         assertEquals("64:ff9b::192.0.2.1", h("64:ff9b::192.0.2.1"))
+        // A backslash ends the address's host part, as in the browser: the site is the one before it.
+        assertEquals("good.example", h("https://good.example\\:@other.example/"))
     }
 
     /**

@@ -200,6 +200,9 @@ pub struct Shared {
     /// The current pause's "Resumed" marker is in the log (put there by the first record after
     /// a timed pause ran out, or by the config that ended it).
     resume_logged: AtomicBool,
+    /// Held while the markers are decided ([`Shared::mark_pause`], [`Shared::resume_if_ran_out`]):
+    /// a record that read a config before a newer one came in must not mark against the old one.
+    marking: Mutex<()>,
     /// Serializes stats writes and holds the highest snapshot number written to disk, so a
     /// synchronous `persist_stats` waits for any write in flight even when nothing new is dirty.
     stats_writing: Arc<Mutex<u64>>,
@@ -343,6 +346,7 @@ impl Shared {
             log_seen: Mutex::new(LruCache::new(NonZeroUsize::new(512).unwrap())),
             log_seen_key: std::collections::hash_map::RandomState::new(),
             resume_logged: AtomicBool::new(false),
+            marking: Mutex::new(()),
             stats_writing: Arc::new(Mutex::new(0)),
             stats_seq: AtomicU64::new(0),
             config: ArcSwap::from_pointee(config),
@@ -361,8 +365,12 @@ impl Shared {
                         // wrote the families before this read or reaches the new resolver itself.
                         self.upstream.load().set_families(self.has_v4.load(Ordering::SeqCst), self.has_v6.load(Ordering::SeqCst));
                         *cur = config.upstream.clone();
-                        // Answers from the previous resolver may differ (e.g. ISP-level blocking).
-                        self.cache.lock().clear();
+                        // Answers from the previous resolver may differ (e.g. ISP-level blocking),
+                        // also one still on its way: it is not kept (`keep_answer`, which reads
+                        // the generation under this lock).
+                        let mut cache = self.cache.lock();
+                        self.answer_generation.fetch_add(1, Ordering::AcqRel);
+                        cache.clear();
                     }
                     Err(e) => log::warn!("invalid upstream config: {e}"),
                 }
@@ -387,6 +395,7 @@ impl Shared {
             return;
         }
         self.rules_watch.send_modify(|g| *g += 1);
+        let _marking = self.marking.lock();
         let (now, boot) = (now_ms(), clock::boot_ms());
         let running = |c: &Config| c.pause_until_boot > boot;
         // Unless a record already marked it (`resume_if_ran_out`).
@@ -415,11 +424,17 @@ impl Shared {
     /// it, so the log does not show lookups made after the pause above its end.
     fn resume_if_ran_out(&self, cfg: &Config) {
         let end = cfg.pause_until_boot;
-        if end == 0 || end == u64::MAX || self.resume_logged.load(Ordering::Relaxed) {
+        if end == 0 || end == u64::MAX || self.resume_logged.load(Ordering::Relaxed) || clock::boot_ms() < end {
             return;
         }
+        // Decided with the markers locked, on the config as it is now: `cfg` may have been
+        // replaced since it was read (a new pause re-arms the marker, and a mark for the pause
+        // that ended would then be taken for the new one's, which would never be marked).
+        let _marking = self.marking.lock();
+        let cfg = self.config.load();
+        let end = cfg.pause_until_boot;
         let boot = clock::boot_ms();
-        if boot >= end && !self.resume_logged.swap(true, Ordering::Relaxed) {
+        if end != 0 && end != u64::MAX && boot >= end && !self.resume_logged.swap(true, Ordering::Relaxed) {
             self.log_marker(Action::Resumed, now_ms().saturating_sub(boot - end));
         }
     }
@@ -491,11 +506,15 @@ impl Shared {
     /// own names, or a public one for a name the new network calls its own, must not be served
     /// on the new network.
     pub(crate) fn keep_answer(&self, asked_on: u64, key: &cache::Key, resp: &[u8], info: &dns::ResponseInfo) {
+        // The generation is read with the cache locked: a change that empties the cache bumps it
+        // under the same lock, so an answer is never inserted after the emptying it predates.
+        let mut cache = self.cache.lock();
         if self.answer_generation.load(Ordering::Acquire) != asked_on {
             return;
         }
+        cache.insert(key.clone(), resp, info);
+        drop(cache);
         self.note_answer(&key.name, info);
-        self.cache.lock().insert(key.clone(), resp, info);
     }
 
     /// Notes that `name` got an answer with a public address on the current network.
@@ -559,8 +578,10 @@ impl Shared {
             } else {
                 c.evict_names(|n| self.network_owns(n));
             }
-            drop(c);
-            // Encrypted resolver connections were bound to the old network.
+        }
+        // Encrypted resolver connections were bound to the old network: not to its list of
+        // resolvers, which a renewal or another address family changes on the same network.
+        if new_net {
             self.upstream.load().reset_connections(handle != 0);
         }
         if self.offline() {
@@ -578,7 +599,7 @@ impl Shared {
                 let from = std::mem::replace(&mut *self.net_announced.lock(), label.clone());
                 let name = if label.is_empty() { "network".to_string() } else { label };
                 let what = if from.is_empty() || from == name { name } else { format!("{from} → {name}") };
-                self.event(health::Kind::NetworkChanged, "", 0, &format!("{what} · dns={desc} v4={v4} v6={v6}"));
+                self.event(health::Kind::NetworkChanged, "", 0, &format!("{what}, dns={desc} v4={v4} v6={v6}"));
             }
         }
         changed
@@ -619,7 +640,7 @@ impl Shared {
     async fn upstream_exchange_inner(&self, q: &[u8]) -> std::io::Result<Vec<u8>> {
         let up = self.upstream.load_full();
         if matches!(*up, upstream::Upstream::System) {
-            return self.system_exchange(q).await;
+            return self.system_exchange(q, None).await;
         }
         // No network at all: a dial could only time out (5 s per lookup, and a failed dial
         // recorded against the resolver).
@@ -630,7 +651,7 @@ impl Shared {
             && let Some(p) = dns::parse_query(q)
             && self.network_owns(&p.name)
         {
-            match self.system_exchange(q).await {
+            match self.system_exchange(q, Some(&p.name)).await {
                 Ok(r) if !matches!(dns::rcode_of(&r), dns::RCODE_SERVFAIL | dns::RCODE_REFUSED) => {
                     if !private_reverse_zone(&p.name) && holds_public_address(&r) {
                         // Waited for briefly: a network that blocks encrypted DNS must not hold
@@ -662,13 +683,18 @@ impl Shared {
     }
 
     /// `q` to the network's own resolvers, asked again on the new network if the phone moves
-    /// meanwhile.
-    async fn system_exchange(&self, q: &[u8]) -> std::io::Result<Vec<u8>> {
+    /// meanwhile. `owned`: the name, when an encrypted resolver is chosen and the query goes to
+    /// the network's resolvers only because the network owns that name: on a network that does
+    /// not own it, it is not asked in plaintext there (an error: the encrypted resolver is next).
+    async fn system_exchange(&self, q: &[u8], owned: Option<&str>) -> std::io::Result<Vec<u8>> {
         let mut moved = self.net_watch.subscribe();
         let servers = self.system_servers.load_full();
         tokio::select! {
             r = upstream::system_exchange(&servers, q) => r,
             Ok(()) = moved.changed() => {
+                if owned.is_some_and(|name| !self.network_owns(name)) {
+                    return Err(std::io::Error::other("the name is not the new network's"));
+                }
                 self.counters.dns_requeried.fetch_add(1, Ordering::Relaxed);
                 upstream::system_exchange(&self.system_servers.load_full(), q).await
             }
@@ -710,8 +736,14 @@ impl Shared {
         if !self.in_episode.load(Ordering::Acquire) {
             return;
         }
-        let Some(ep) = self.episode.lock().take() else { return };
-        self.in_episode.store(false, Ordering::Release);
+        // The flag goes down under the lock that holds the episode, as it goes up in
+        // `begin_episode`: a new episode begun in between would be left open with the flag down.
+        let ep = {
+            let mut e = self.episode.lock();
+            let Some(ep) = e.take() else { return };
+            self.in_episode.store(false, Ordering::Release);
+            ep
+        };
         let ms = clock::since_ms(ep.boot).min(u32::MAX as u64) as u32;
         let n = |v: u64, what: &str| format!("{v} {what}{}", if v == 1 { "" } else { "s" });
         let detail = format!("no network: {} and {} failed", n(ep.connects, "connection"), n(ep.lookups, "DNS lookup"));
@@ -1305,21 +1337,23 @@ mod tests {
         assert_eq!(h["counts"]["connect_failed"], 255);
         assert_eq!(h["events"].as_array().unwrap().len(), 2, "one offline stretch + the passthrough");
         assert_eq!(h["events"][0]["k"], "network_lost");
-        s.set_network_info("Wi-Fi · lan", vec!["lan".into(), "campus.example.edu".into()]);
+        s.set_network_info("Wi-Fi", vec!["lan".into(), "campus.example.edu".into()]);
         s.set_network(vec!["192.168.1.1:53".parse().unwrap()], true, false, 7);
         let h = s.health_json(300);
         let lost = h["events"].as_array().unwrap().iter().find(|e| e["k"] == "network_lost").unwrap().clone();
         assert_eq!(lost["detail"], "no network: 255 connections and 1000 DNS lookups failed");
-        assert!(h["events"][0]["detail"].as_str().unwrap().starts_with("Wi-Fi · lan · dns=local"), "{}", h["events"][0]);
+        let detail = h["events"][0]["detail"].as_str().unwrap();
+        assert!(detail.starts_with("Wi-Fi, dns=local"), "{}", h["events"][0]);
+        assert!(!detail.contains('\u{b7}'), "no middle dot in what a report shows: {detail}");
         s.dns_failure(health::Kind::DnsFailed, "x.test", 1, "timeout");
         assert_eq!(s.health_json(300)["events"][0]["host"], "x.test");
         // Search domains: multi-label ones only, matched on label boundaries.
         assert!(s.in_search_domain("lms.campus.example.edu") && s.in_search_domain("campus.example.edu"));
         assert!(!s.in_search_domain("router.lan") && !s.in_search_domain("xcampus.example.edu"));
         // A second network: the event names both.
-        s.set_network_info("Wi-Fi · eduroam", Vec::new());
+        s.set_network_info("Mobile data", Vec::new());
         s.set_network(vec!["10.0.0.53:53".parse().unwrap()], true, false, 8);
-        assert!(s.health_json(1)["events"][0]["detail"].as_str().unwrap().starts_with("Wi-Fi · lan → Wi-Fi · eduroam"));
+        assert!(s.health_json(1)["events"][0]["detail"].as_str().unwrap().starts_with("Wi-Fi → Mobile data"));
     }
 
     /// Neither the exported report nor the recorder's network event names
@@ -1479,6 +1513,29 @@ mod tests {
         let kinds: Vec<&str> = log.iter().map(|e| e["a"].as_str().unwrap()).collect();
         assert_eq!(kinds, ["Paused", "Resumed"]);
         assert!(log[1]["t"].as_u64().unwrap() >= now, "resumed now, not at the wall-clock end");
+    }
+
+    /// A record that read the config of a pause that ran out, and reaches the "Resumed" marker
+    /// after the app sent a new pause, marks nothing: the pause it read was marked by that config
+    /// (a second "Resumed", and none for the new pause's end).
+    #[test]
+    fn a_record_with_the_old_config_marks_no_second_resume() {
+        let s = Shared::new(Config::default());
+        s.set_config(Config { paused_until_ms: now_ms() + 60_000, pause_left_ms: Some(1), ..Config::default() });
+        let stale = s.config.load_full();
+        while clock::boot_ms() < stale.pause_until_boot {
+            std::thread::yield_now();
+        }
+        // The config of a new pause comes in; it marks the first one's end and its own start.
+        s.set_config(Config { paused_until_ms: u64::MAX, ..Config::default() });
+        let kinds = |s: &Shared| -> Vec<String> {
+            let log: Vec<serde_json::Value> = serde_json::from_str(&s.log_json(0, 10)).unwrap();
+            log.iter().map(|e| e["a"].as_str().unwrap().to_string()).collect()
+        };
+        s.resume_if_ran_out(&stale);
+        assert_eq!(kinds(&s), ["Paused", "Resumed", "Paused"], "a second Resumed for the first pause");
+        s.set_config(Config::default());
+        assert_eq!(kinds(&s), ["Paused", "Resumed", "Paused", "Resumed"], "the new pause's end is not marked");
     }
 
     /// A pause the app re-sends with no wall-clock end (the wall time moved past it) but time left
@@ -1783,6 +1840,157 @@ mod tests {
         s.set_network(vec!["198.51.100.53:53".parse().unwrap()], true, false, 8);
         let got = s.cache.lock().get(&key, 9, false, clock::boot_ms());
         assert!(matches!(got, cache::Lookup::Miss), "the old network's answer is still served on the new one");
+    }
+
+    /// The flag that lets the hot paths skip the episode lock always says what the lock holds:
+    /// an episode begun while another ends is never left open with the flag down (every later
+    /// end would return early and the event stay at 0 ms).
+    #[test]
+    fn the_episode_flag_follows_the_episode() {
+        let s = Shared::new(Config::default());
+        let done = std::sync::atomic::AtomicUsize::new(0);
+        let mismatches = std::sync::atomic::AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                for _ in 0..20_000 {
+                    s.end_episode();
+                }
+                done.fetch_add(1, Ordering::SeqCst);
+            });
+            scope.spawn(|| {
+                for _ in 0..20_000 {
+                    s.begin_episode();
+                }
+                done.fetch_add(1, Ordering::SeqCst);
+            });
+            scope.spawn(|| {
+                while done.load(Ordering::SeqCst) < 2 {
+                    let held = s.episode.lock();
+                    if held.is_some() != s.in_episode.load(Ordering::Acquire) {
+                        mismatches.fetch_add(1, Ordering::SeqCst);
+                    }
+                }
+            });
+        });
+        assert_eq!(mismatches.load(Ordering::SeqCst), 0, "the flag disagreed with the episode it guards");
+        s.end_episode();
+        assert!(s.episode.lock().is_none() && !s.in_episode.load(Ordering::Acquire));
+    }
+
+    /// An answer the previous resolver gives after the user switched to another one is not
+    /// kept: the switch emptied the cache because that resolver's answers may differ.
+    #[test]
+    fn a_switched_away_resolvers_late_answer_is_not_kept() {
+        let s = Shared::new(Config::default());
+        s.set_network(vec!["192.0.2.53:53".parse().unwrap()], true, false, 7);
+        let asked_on = s.answer_generation.load(Ordering::Acquire);
+        let doh = upstream::UpstreamConfig::Doh { url: "https://dns.example/dns-query".into(), bootstrap: vec!["192.0.2.1".parse().unwrap()] };
+        s.set_config(Config { upstream: doh, ..Config::default() });
+        let raw = dns::build_query(1, "www.blocked-by-isp.example", 1);
+        let q = dns::parse_query(&raw).unwrap();
+        let mut resp = dns::blocked_response(&raw, &q, dns::BlockMode::NullIp, 300);
+        let l = resp.len();
+        let at = if q.edns { l - 11 - 4 } else { l - 4 };
+        resp[at..at + 4].copy_from_slice(&[203, 0, 113, 66]);
+        let info = dns::inspect(&resp).unwrap();
+        let key = cache::Key { name: "www.blocked-by-isp.example".into(), qtype: 1, qclass: 1, do_bit: false };
+        s.keep_answer(asked_on, &key, &resp, &info);
+        assert!(matches!(s.cache.lock().get(&key, 9, false, clock::boot_ms()), cache::Lookup::Miss), "the old resolver's answer was kept");
+        assert!(!s.saw_public_recently("www.blocked-by-isp.example"), "the old resolver's answer reached the rebinding guard");
+    }
+
+    /// An encrypted resolver's connections belong to a network, not to the network's list of
+    /// resolvers: a new list on the same network (DHCP, another family) leaves them open, a
+    /// different network, or none, closes them.
+    #[test]
+    fn a_new_resolver_list_on_the_same_network_keeps_encrypted_connections() {
+        let doh = upstream::UpstreamConfig::Doh { url: "https://dns.example/dns-query".into(), bootstrap: vec!["192.0.2.1".parse().unwrap()] };
+        let s = Shared::new(Config { upstream: doh, ..Config::default() });
+        s.set_network(vec!["192.0.2.53:53".parse().unwrap()], true, false, 7);
+        let on_7 = s.upstream.load().network_number();
+        s.set_network(vec!["192.0.2.54:53".parse().unwrap()], true, false, 7);
+        assert_eq!(s.upstream.load().network_number(), on_7, "a new resolver list on the same network closed the connections");
+        s.set_network(vec!["192.0.2.54:53".parse().unwrap()], true, true, 7);
+        assert_eq!(s.upstream.load().network_number(), on_7);
+        s.set_network(vec!["192.0.2.54:53".parse().unwrap()], true, true, 8);
+        assert_eq!(s.upstream.load().network_number(), on_7 + 1, "another network keeps them");
+        s.set_network(vec![], false, false, 0);
+        assert_eq!(s.upstream.load().network_number(), on_7 + 2, "no network keeps them");
+    }
+
+    /// A plaintext resolver on loopback: counts the queries it gets, tells `asked` of the first,
+    /// and answers every one with 203.0.113.9 once `go` is notified (at once when `go` is None).
+    async fn plain_resolver(asked: Arc<tokio::sync::Notify>, go: Option<Arc<tokio::sync::Notify>>) -> (SocketAddr, Arc<std::sync::atomic::AtomicUsize>) {
+        let server = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let addr = server.local_addr().unwrap();
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let h = hits.clone();
+        tokio::spawn(async move {
+            let mut buf = [0u8; 512];
+            loop {
+                let (n, from) = server.recv_from(&mut buf).await.unwrap();
+                h.fetch_add(1, Ordering::SeqCst);
+                asked.notify_one();
+                if let Some(go) = &go {
+                    go.notified().await;
+                }
+                let q = dns::parse_query(&buf[..n]).unwrap();
+                let mut r = dns::blocked_response(&buf[..n], &q, dns::BlockMode::NullIp, 300);
+                let l = r.len();
+                let at = if q.edns { l - 11 - 4 } else { l - 4 };
+                r[at..at + 4].copy_from_slice(&[203, 0, 113, 9]);
+                server.send_to(&r, from).await.unwrap();
+            }
+        });
+        (addr, hits)
+    }
+
+    /// With an encrypted resolver, a search-domain name asked of the network's resolvers when the
+    /// phone moves to a network that does not own the name is not sent to that network's
+    /// plaintext resolvers: the user chose an encrypted one.
+    #[tokio::test]
+    async fn a_network_name_in_flight_is_not_asked_in_plaintext_on_the_next_network() {
+        // The encrypted resolver is not reachable (a closed loopback port): its answer is not the point.
+        let doh = upstream::UpstreamConfig::Doh { url: "https://dns.example:9/dns-query".into(), bootstrap: vec!["127.0.0.1".parse().unwrap()] };
+        let s = Shared::new(Config { upstream: doh, ..Config::default() });
+        let (old_asked, old_go) = (Arc::new(tokio::sync::Notify::new()), Arc::new(tokio::sync::Notify::new()));
+        let (old, _) = plain_resolver(old_asked.clone(), Some(old_go)).await;
+        let (new, new_hits) = plain_resolver(Arc::new(tokio::sync::Notify::new()), None).await;
+        s.set_network_info("Wi-Fi", vec!["corp.example".into()]);
+        s.set_network(vec![old], true, false, 7);
+        let q = dns::build_query(1, "app.corp.example", dns::TYPE_A);
+        let lookup = {
+            let s = s.clone();
+            tokio::spawn(async move { s.upstream_exchange(&q, || true).await })
+        };
+        // The old network's resolver has the query and keeps it: now the phone moves.
+        old_asked.notified().await;
+        s.set_network_info("Mobile data", vec![]);
+        s.set_network(vec![new], true, false, 8);
+        let _ = lookup.await.unwrap();
+        assert_eq!(new_hits.load(Ordering::SeqCst), 0, "the next network's plaintext resolver got a name it does not own");
+    }
+
+    /// The same move to a network that owns the name too (the same search domain): asked there,
+    /// as without an encrypted resolver.
+    #[tokio::test]
+    async fn a_network_name_in_flight_is_asked_again_where_the_next_network_owns_it() {
+        let doh = upstream::UpstreamConfig::Doh { url: "https://dns.example:9/dns-query".into(), bootstrap: vec!["127.0.0.1".parse().unwrap()] };
+        let s = Shared::new(Config { upstream: doh, ..Config::default() });
+        let (old_asked, old_go) = (Arc::new(tokio::sync::Notify::new()), Arc::new(tokio::sync::Notify::new()));
+        let (old, _) = plain_resolver(old_asked.clone(), Some(old_go)).await;
+        let (new, new_hits) = plain_resolver(Arc::new(tokio::sync::Notify::new()), None).await;
+        s.set_network_info("Wi-Fi", vec!["corp.example".into()]);
+        s.set_network(vec![old], true, false, 7);
+        let q = dns::build_query(1, "app.corp.example", dns::TYPE_A);
+        let lookup = {
+            let s = s.clone();
+            tokio::spawn(async move { s.upstream_exchange(&q, || true).await })
+        };
+        old_asked.notified().await;
+        s.set_network(vec![new], true, false, 8);
+        assert!(lookup.await.unwrap().is_ok());
+        assert_eq!(new_hits.load(Ordering::SeqCst), 1);
     }
 
     /// Without any network an encrypted lookup fails at once instead of dialling the resolver

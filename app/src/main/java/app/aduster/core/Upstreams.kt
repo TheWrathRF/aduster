@@ -114,6 +114,12 @@ object Upstreams {
         return if (p.label.endsWith(")")) "${p.label.removeSuffix(")")}, $proto)" else "${p.label} ($proto)"
     }
 
+    /**
+     * [label] with a line break allowed after each hyphen of a protocol name: the line breaker
+     * finds none there, and a name wider than the line is cut inside "HTTPS" ("HTTP" and "S)").
+     */
+    fun wrappable(label: String): String = label.replace("DNS-over-", "DNS-\u200Bover-\u200B")
+
     /** Row detail for the DNS server picker, omitting the protocol already in [pickerLabel]. */
     fun pickerDetail(p: Preset): String =
         if (p.id.endsWith("-doh") || p.id.endsWith("-dot")) p.detail.substringAfter(", ") else p.detail

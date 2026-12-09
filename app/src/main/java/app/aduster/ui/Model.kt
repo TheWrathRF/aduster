@@ -191,9 +191,17 @@ data class LogItem(
          * Entry by entry: one malformed entry must not empty the whole batch, or the Log stops
          * updating because the sequence never moves past it.
          */
-        fun parseAll(json: String): List<LogItem> {
-            val arr = runCatching { Json.parseToJsonElement(json).jsonArray }.getOrNull() ?: return emptyList()
-            return arr.mapNotNull { e ->
+        fun parseAll(json: String): List<LogItem> = parseBatch(json).items
+
+        /** A raw batch read once: its entries, and the highest sequence number in it. */
+        class Batch(val items: List<LogItem>, val top: Long)
+
+        fun parseBatch(json: String): Batch {
+            val arr = runCatching { Json.parseToJsonElement(json).jsonArray }.getOrNull() ?: return Batch(emptyList(), 0L)
+            // The highest sequence number counts also for entries that did not parse; an entry
+            // with none is skipped, not fatal for the batch.
+            val top = arr.maxOfOrNull { e -> runCatching { e.jsonObject["s"]!!.jsonPrimitive.long }.getOrDefault(0L) } ?: 0L
+            val items = arr.mapNotNull { e ->
                 runCatching {
                     val o = e.jsonObject
                     LogItem(
@@ -212,11 +220,11 @@ data class LogItem(
                     )
                 }.getOrNull()
             }
+            return Batch(items, top)
         }
 
         /** The highest sequence number in a raw batch, also when some entries did not parse. */
-        fun maxSeq(json: String): Long =
-            runCatching { Json.parseToJsonElement(json).jsonArray.maxOf { it.jsonObject["s"]!!.jsonPrimitive.long } }.getOrDefault(0L)
+        fun maxSeq(json: String): Long = parseBatch(json).top
     }
 }
 

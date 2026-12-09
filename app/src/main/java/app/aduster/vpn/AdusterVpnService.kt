@@ -304,12 +304,15 @@ class AdusterVpnService : VpnService() {
     )
     private val store by lazy { SettingsStore.get(this) }
 
+    @Volatile
     private var settings = Settings()
     /** This copy is the released one (a re-signed copy refuses to start protection); asked once. */
     private val intact by lazy { NativeCore.nativeIntact() }
     /** Settings read and the engine configured (stats, Home's counts): cheap, done at creation. */
+    @Volatile
     private var engineReady = false
     /** Filter tables installed and loaded: only when protection starts or a check needs them. */
+    @Volatile
     private var initialized = false
     /** The newest start id: a stop ends the service only if no command arrived after it. */
     @Volatile
@@ -332,8 +335,10 @@ class AdusterVpnService : VpnService() {
     @Volatile
     private var httpsState = "off"
     private var tunSignature: String? = null
+    @Volatile
     private var monitor: NetworkMonitor? = null
     /** Port of the browsers' HTTPS filter, 0 when it is off. */
+    @Volatile
     private var proxyPort = 0
     /** What the running proxy was started with; unchanged config means no native call. */
     private var proxySignature: String? = null
@@ -342,6 +347,7 @@ class AdusterVpnService : VpnService() {
      * certificate is read again); null = not checked yet. Invalidated by trust-store changes.
      */
     private var caTrusted: Pair<String, Boolean>? = null
+    @Volatile
     private var caCheckedAt = 0L
     /** "Block connections without VPN" is on for us (see [Notifications.showLockdown]). */
     @Volatile
@@ -433,14 +439,14 @@ class AdusterVpnService : VpnService() {
             // One binder call for Home and Diagnostics: the running state rides along.
             s = withField(s, "running", "$running")
             if (!intact) s = withField(s, "intact", "false")
-            return withField(withField(s, "private_dns_strict", "${monitor?.privateDnsStrict ?: false}"), "lockdown", "$lockdown")
+            return withField(withField(s, "private_dns_strict", "${privateDnsStrict()}"), "lockdown", "$lockdown")
         }
         override fun log(since: Long, max: Int): String = NativeCore.nativeLog(since, max)
         override fun logAfter(since: Long, max: Int): String = NativeCore.nativeLogAfter(since, max)
         override fun startedAt(): Long = android.os.Process.getStartElapsedRealtime()
         // Splice in the Kotlin-side facts the engine cannot see.
         override fun diagnostics(): String =
-            withField(withField(NativeCore.nativeDiagnostics(), "private_dns_strict", "${monitor?.privateDnsStrict ?: false}"), "lockdown", "$lockdown")
+            withField(withField(NativeCore.nativeDiagnostics(), "private_dns_strict", "${privateDnsStrict()}"), "lockdown", "$lockdown")
         // While protection is off the lists are loaded for the check (and not on every app
         // open); the answer says whether the engine runs.
         // In turn with the protection's tasks (see [serially]): loading the tables waits on the
@@ -464,6 +470,9 @@ class AdusterVpnService : VpnService() {
         override fun unbypass(host: String): Boolean = NativeCore.nativeUnbypass(host)
         override fun pauseSite(host: String, minutes: Int): Boolean = NativeCore.nativePauseSite(host, minutes)
     }
+
+    /** Private DNS in strict mode: the running monitor's reading, else the system's (a binder thread's call). */
+    private fun privateDnsStrict(): Boolean = privateDnsStrictOf(monitor?.privateDnsStrict) { systemPrivateDnsStrict(this) }
 
     /** Adds one raw JSON field to an object string (the engine returns "{}" before it starts). */
     private fun withField(json: String, key: String, raw: String): String {
@@ -1007,6 +1016,7 @@ class AdusterVpnService : VpnService() {
         NativeCore.nativeProxyStop()
         proxyPort = 0
         proxySignature = null
+        httpsState = "off"
         running = false
         tunSignature = null
         checkLockdown()

@@ -70,7 +70,7 @@ internal const val SHARE_PAUSE_MINUTES = 15
  */
 internal fun sharedHost(text: String?): String? {
     val url = Regex("""https?://[^\s<>"'()\[\]{}]+""", RegexOption.IGNORE_CASE).find(text ?: return null)?.value ?: return null
-    val name = url.substringAfter("://").substringBefore('/').substringBefore('?').substringBefore('#')
+    val name = UserRules.authorityOf(url.substringAfter("://"))
         .substringAfterLast('@').substringBefore(':').trimEnd('.', ',', ';', '!')
     val ascii = runCatching { IDN.toASCII(name) }.getOrNull() ?: return null
     val host = UserRules.siteHost(ascii) ?: return null

@@ -28,23 +28,69 @@ class CaManagerTest {
         val busy: () -> Boolean = { throw KeyStoreException("store busy") }
         assertTrue(CaManager.trustState("AA:01") { true })
         assertFalse("a new certificate", CaManager.trustState("BB:02", busy))
-        assertTrue("the old one again", CaManager.trustState("AA:01") { true })
+        assertTrue("the old one again", CaManager.trustState("AA:01", busy))
+        assertFalse("nothing known for a certificate never read", CaManager.trustState("CC:03", busy))
+    }
+
+    /** A trust store stand-in: user certificates by alias. */
+    private class FakeStore(val certs: MutableMap<String, ByteArray> = linkedMapOf()) : CaManager.CertStore {
+        var lookups = 0
+        override fun userAliases() = certs.keys.asSequence()
+        override fun certAt(alias: String): ByteArray? {
+            lookups++
+            return certs[alias]
+        }
+    }
+
+    /**
+     * The cheap re-check looks at the alias found last time, but only for the certificate it was
+     * found for: a new certificate (the old one removed, the new one at another alias), or the
+     * same one under a new alias, is looked for in the whole store before it is called missing.
+     */
+    @Test
+    fun theCheapRecheckScansWhenItsAliasDoesNotHoldOurCertificate() {
+        val one = "certificate one".encodeToByteArray()
+        val two = "certificate two".encodeToByteArray()
+        val store = FakeStore(linkedMapOf("user:h.0" to one))
+        assertTrue(CaManager.installed(one, full = true, store))
+        assertTrue("alias still holds it", CaManager.installed(one, full = false, store))
+
+        // The old certificate is removed and a new one installed: alias .0 is gone, .1 holds ours.
+        store.certs.clear()
+        store.certs["user:h.1"] = two
+        assertTrue("a new certificate under another alias", CaManager.installed(two, full = false, store))
+        // That alias is remembered: the next check looks at it alone.
+        store.lookups = 0
+        assertTrue(CaManager.installed(two, full = false, store))
+        assertEquals(1, store.lookups)
+
+        // The same certificate re-indexed under another alias.
+        store.certs.clear()
+        store.certs["user:h.0"] = "another".encodeToByteArray()
+        store.certs["user:h.2"] = two
+        assertTrue("moved to another alias", CaManager.installed(two, full = false, store))
+
+        // Really removed: not installed, and the answer is that.
+        store.certs.clear()
+        assertFalse(CaManager.installed(two, full = false, store))
+        store.certs["user:h.3"] = two
+        assertTrue("installed again", CaManager.installed(two, full = false, store))
     }
 
     /** Two processes copying the same file at once each write their own temporary file; the result is whole. */
     @Test
     fun concurrentCopiesLeaveOneWholeFile() {
         val dir = java.nio.file.Files.createTempDirectory("copy-test").toFile()
+        val pool = java.util.concurrent.Executors.newFixedThreadPool(8)
         try {
             val f = java.io.File(dir, "res.json")
             val body = ByteArray(2_000_000) { (it % 251).toByte() }
-            val pool = java.util.concurrent.Executors.newFixedThreadPool(8)
             val jobs = (1..16).map { pool.submit { app.aduster.filters.FilterStore.copyWhole({ java.io.ByteArrayInputStream(body) }, f) } }
             jobs.forEach { it.get() }
-            pool.shutdown()
             assertTrue(f.readBytes().contentEquals(body))
             assertEquals(listOf("res.json"), dir.list()!!.toList())
         } finally {
+            pool.shutdownNow()
             dir.deleteRecursively()
         }
     }

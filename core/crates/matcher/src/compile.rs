@@ -1,5 +1,5 @@
 use crate::Class;
-use crate::rule::{Line, Pattern, badfilter_key, is_domain, parse_line};
+use crate::rule::{Line, Pattern, badfilter_key, is_domain, lowercase_regex_text, parse_line};
 use crate::table::{HEADER, MAGIC, VERSION, build_regex, exact_hash, subdomain_hash, suffix_hash};
 use std::collections::HashSet;
 
@@ -86,7 +86,7 @@ pub fn compile(sources: &[Source]) -> (Vec<u8>, CompileStats) {
             if let Line::Rule(r) = &parsed
                 && !bad_patterns.is_empty()
                 && (if let Pattern::Regex(re) = &r.pattern {
-                    bad_patterns.contains(&Pattern::Regex(re.to_ascii_lowercase()))
+                    bad_patterns.contains(&Pattern::Regex(lowercase_regex_text(re)))
                 } else {
                     bad_patterns.contains(&r.pattern)
                 })
@@ -192,11 +192,11 @@ fn plain_suffix(line: &str) -> Option<&str> {
     is_domain(d).then_some(d)
 }
 
-/// A regex pattern in lower case, as a `$badfilter` key holds it (a rule's regex keeps its case;
-/// the key is written in lower case).
+/// A regex pattern in lower case (but for its escape letters), as a `$badfilter` key holds it (a
+/// rule's regex keeps its case; the key is written in lower case).
 fn lowercase_regex(p: Pattern) -> Pattern {
     match p {
-        Pattern::Regex(re) => Pattern::Regex(re.to_ascii_lowercase()),
+        Pattern::Regex(re) => Pattern::Regex(lowercase_regex_text(&re)),
         other => other,
     }
 }

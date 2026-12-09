@@ -25,6 +25,10 @@ static SHARED: Mutex<Option<Arc<Shared>>> = Mutex::new(None);
 static ENGINE: EngineSlot = EngineSlot::new();
 
 const CLASS_NAME: &str = "app/aduster/core/NativeCore";
+/// What the engine calls back, by the JNI signature `NativeCore.kt` gives it (the test below
+/// reads both).
+const OWNER_UID_SIG: &str = "(IZJJIJJI)I";
+const ENGINE_EXIT_SIG: &str = "()V";
 
 /// The JNI type code of a type a native method takes or returns.
 trait JniType {
@@ -113,8 +117,17 @@ pub extern "system" fn JNI_OnLoad(vm: JavaVM, _: *mut c_void) -> jint {
         log::error!("registering native methods failed: {e}");
         return jni::sys::JNI_ERR;
     }
-    if let Ok(id) = env.get_static_method_id(&cls, "ownerUid", "(IZJJIJJI)I") {
-        let _ = OWNER_UID.set(id);
+    match env.get_static_method_id(&cls, "ownerUid", OWNER_UID_SIG) {
+        Ok(id) => {
+            let _ = OWNER_UID.set(id);
+        }
+        Err(e) => {
+            // The lookup leaves a NoSuchMethodError pending, and nothing below may run with one
+            // (nor may the library's load return with one): without the method the engine asks
+            // no app for a query.
+            log::error!("NativeCore.ownerUid not found: {e}");
+            clear_pending(&mut env);
+        }
     }
     if let Ok(g) = env.new_global_ref(cls) {
         let _ = CLASS.set(g);
@@ -124,7 +137,7 @@ pub extern "system" fn JNI_OnLoad(vm: JavaVM, _: *mut c_void) -> jint {
 }
 
 /// The registered methods match `NativeCore.kt`'s `external fun` declarations: every one, by
-/// name and by the signature Kotlin's types give.
+/// name and by the signature Kotlin's types give; the two it calls back are there too.
 #[cfg(test)]
 #[test]
 fn natives_match_kotlin() {
@@ -137,6 +150,18 @@ fn natives_match_kotlin() {
         "" => "V",
         other => panic!("no JNI code for Kotlin type {other}"),
     };
+    // What the engine calls back: static (`@JvmStatic`) and with the signature it looks up.
+    let callback = |name: &str| {
+        let at = kt.find(&format!("fun {name}(")).unwrap_or_else(|| panic!("NativeCore.kt has no fun {name}"));
+        assert!(kt[..at].trim_end().ends_with("@JvmStatic"), "{name} must be @JvmStatic");
+        let rest = &kt[at + "fun ".len() + name.len() + 1..];
+        let (params, rest) = rest.split_once(')').unwrap();
+        let ret = rest.split(['{', '=']).next().unwrap().trim().strip_prefix(':').unwrap_or("");
+        let args: String = params.split(',').filter(|p| !p.trim().is_empty()).map(|p| code(p.split_once(':').unwrap().1)).collect();
+        format!("({args}){}", code(ret))
+    };
+    assert_eq!(callback("ownerUid"), OWNER_UID_SIG);
+    assert_eq!(callback("onEngineExit"), ENGINE_EXIT_SIG);
     let mut declared: Vec<(String, String)> = kt
         .split("external fun ")
         .skip(1)
@@ -166,8 +191,22 @@ fn guard<T>(what: &str, default: T, f: impl FnOnce() -> T) -> T {
     }
 }
 
+/// Clears a Java exception a failed JNI call left pending (a later call with one pending is
+/// undefined: CheckJNI aborts, and the exception would surface in Kotlin far from its cause).
+fn clear_pending(env: &mut JNIEnv) {
+    if env.exception_check().unwrap_or(false) {
+        let _ = env.exception_clear();
+    }
+}
+
 fn jstr(env: &mut JNIEnv, s: &JString) -> String {
-    env.get_string(s).map(|s| s.into()).unwrap_or_default()
+    match env.get_string(s) {
+        Ok(s) => s.into(),
+        Err(_) => {
+            clear_pending(env);
+            String::new()
+        }
+    }
 }
 
 fn to_jstring(env: &mut JNIEnv, s: &str) -> jni::sys::jstring {
@@ -244,8 +283,8 @@ fn notify_engine_exit() {
     let (Some(vm), Some(class)) = (VM.get(), CLASS.get()) else { return };
     let Ok(mut env) = vm.attach_current_thread_as_daemon() else { return };
     let cls = unsafe { JClass::from_raw(class.as_obj().as_raw()) };
-    if env.call_static_method(&cls, "onEngineExit", "()V", &[]).is_err() {
-        let _ = env.exception_clear();
+    if env.call_static_method(&cls, "onEngineExit", ENGINE_EXIT_SIG, &[]).is_err() {
+        clear_pending(&mut env);
     }
 }
 

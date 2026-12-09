@@ -11,6 +11,7 @@ import app.aduster.filters.FilterUpdater
 import app.aduster.filters.ListMeta
 import app.aduster.filters.UpdatePhase
 import app.aduster.settings.Settings
+import app.aduster.settings.isHttpsListUrl
 import app.aduster.ui.LogItem
 import app.aduster.ui.QueryAction
 import app.aduster.ui.SiteCheck
@@ -22,9 +23,11 @@ import app.aduster.ui.common.progressLabel
 import app.aduster.ui.filters.NOT_A_SITE_HINT
 import app.aduster.ui.filters.RULE_SYNTAX
 import app.aduster.ui.filters.SiteCheckStep
+import app.aduster.ui.filters.listUrlHint
 import app.aduster.ui.filters.gutterDigits
 import app.aduster.ui.filters.lineStarts
 import app.aduster.ui.filters.siteCheckStep
+import app.aduster.ui.settings.exclusionsSavedAfter
 import app.aduster.ui.settings.exclusionsToSave
 import app.aduster.ui.filters.SiteFixAction
 import app.aduster.ui.filters.activeRuleCount
@@ -34,6 +37,7 @@ import app.aduster.ui.filters.failedListNames
 import app.aduster.ui.filters.filtersSummaryText
 import app.aduster.ui.filters.fixSiteWhy
 import app.aduster.ui.filters.listDetail
+import app.aduster.ui.filters.listToggleDetail
 import app.aduster.ui.filters.rulesEditorPlaceholder
 import app.aduster.ui.filters.showPageRulesSummary
 import app.aduster.ui.filters.siteFixActions
@@ -43,6 +47,7 @@ import app.aduster.ui.filters.updateLine
 import app.aduster.ui.filters.withNeverDecrypt
 import app.aduster.ui.filters.withoutNeverDecrypt
 import app.aduster.ui.log.LogLine
+import app.aduster.ui.log.offersNeverDecrypt
 import app.aduster.ui.log.proxySiteOf
 import app.aduster.ui.parseSiteCheck
 import com.sun.net.httpserver.HttpServer
@@ -79,7 +84,8 @@ class FiltersLogicTest {
         assertEquals(17, FilterUpdater.downloaded(s, web = true, device = english).size)
 
         val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
-        server.executor = java.util.concurrent.Executors.newFixedThreadPool(8)
+        val pool = java.util.concurrent.Executors.newFixedThreadPool(8)
+        server.executor = pool
         server.createContext("/") { ex ->
             val b = "||ads.example^\n".toByteArray()
             ex.sendResponseHeaders(200, b.size.toLong())
@@ -116,6 +122,7 @@ class FiltersLogicTest {
             }
         } finally {
             server.stop(0)
+            pool.shutdownNow()
             tmp.deleteRecursively()
         }
     }
@@ -510,5 +517,95 @@ class FiltersLogicTest {
         assertNull(exclusionsToSave(setOf("a"), setOf("a")))
         assertEquals(setOf("a", "b"), exclusionsToSave(setOf("a", "b"), setOf("a")))
         assertEquals(emptySet<String>(), exclusionsToSave(emptySet(), setOf("a")))
+    }
+
+    /** A failed write leaves the set marked as not saved, so the next leave of the screen tries again. */
+    @Test
+    fun excludedAppsStaysUnsavedWhenTheWriteFails() {
+        assertEquals(setOf("a", "b"), exclusionsSavedAfter(now = setOf("a", "b"), want = setOf("a", "b"), before = setOf("a"), written = true))
+        assertEquals(setOf("a"), exclusionsSavedAfter(now = setOf("a", "b"), want = setOf("a", "b"), before = setOf("a"), written = false))
+        // So the same edit is still a change to save.
+        assertEquals(setOf("a", "b"), exclusionsToSave(setOf("a", "b"), exclusionsSavedAfter(setOf("a", "b"), setOf("a", "b"), setOf("a"), written = false)))
+    }
+
+    /**
+     * Two writes in flight end in either order: the one that ends last does not set the saved set
+     * back to its own when a newer write has taken over (it would write the same set again, and
+     * rebuild the VPN for every app).
+     */
+    @Test
+    fun anOlderWritesLateResultDoesNotSetTheSavedSetBack() {
+        val first = setOf("x")
+        val second = setOf("x", "y")
+        // The second write was marked saved when it started; the first ends after it.
+        assertEquals(second, exclusionsSavedAfter(now = second, want = first, before = emptySet(), written = true))
+        // A failed older write does not take the newer one's mark either.
+        assertEquals(second, exclusionsSavedAfter(now = second, want = first, before = emptySet(), written = false))
+    }
+
+    @Test
+    fun aListAddressNeedsHttpsAndAHost() {
+        assertTrue(isHttpsListUrl("https://list.example/hosts.txt"))
+        assertTrue(isHttpsListUrl("  HTTPS://List.Example/hosts.txt "))
+        assertFalse(isHttpsListUrl("https://"))
+        assertFalse(isHttpsListUrl("https:///hosts.txt"))
+        assertFalse(isHttpsListUrl("https://?x=1"))
+        // A port or user info is not a host.
+        assertFalse(isHttpsListUrl("https://:443/hosts.txt"))
+        assertFalse(isHttpsListUrl("https://user:@:443/hosts.txt"))
+        assertFalse(isHttpsListUrl("https://user:@/hosts.txt"))
+        assertFalse(isHttpsListUrl("https://[]:443/hosts.txt"))
+        assertTrue(isHttpsListUrl("https://list.example:8443/hosts.txt"))
+        assertTrue(isHttpsListUrl("https://user:@list.example/hosts.txt"))
+        assertTrue(isHttpsListUrl("https://[2001:db8::1]:8443/hosts.txt"))
+        assertFalse(isHttpsListUrl("http://list.example/hosts.txt"))
+        assertFalse(isHttpsListUrl("https://list example/hosts.txt"))
+        assertFalse(isHttpsListUrl(""))
+        // The hint waits while the typing can still become an address, and shows once it cannot.
+        for (partial in listOf("", "h", "HTT", "https:/", "https://")) assertFalse(partial, listUrlHint(partial))
+        for (bad in listOf("http://lists.example/a.txt", "ftp", "https:// lists.example")) assertTrue(bad, listUrlHint(bad))
+        assertFalse(listUrlHint("https://lists.example/a.txt"))
+    }
+
+    @Test
+    fun aListWithOnlyDnsCoveredRulesShowsItsCount() {
+        val list = FilterCatalog.lists.first()
+        val now = 1_000_000L
+        // Every hostname rule is enforced by the DNS layer: rules is 0, the list still has rules.
+        val covered = ListMeta(rules = 0, dnsCovered = 12, updatedAt = now - 5_000)
+        assertEquals(listDetail(covered, now), listToggleDetail(list, covered, enabled = true, now = now))
+        assertEquals(list.summary, listToggleDetail(list, covered, enabled = false, now = now))
+        assertEquals(list.summary, listToggleDetail(list, ListMeta(), enabled = true, now = now))
+        assertEquals(list.summary, listToggleDetail(list, null, enabled = true, now = now))
+        val failed = ListMeta(error = "HTTP 500")
+        assertEquals(listDetail(failed, now), listToggleDetail(list, failed, enabled = true, now = now))
+    }
+
+    @Test
+    fun neverDecryptIsOfferedOnlyForASiteThatIsDecrypted() {
+        val on = Settings(httpsFiltering = true)
+        val decrypted = SiteCheck(decrypted = true, filteringActive = true, reasons = emptyList())
+        assertTrue(offersNeverDecrypt("site.example", on, decrypted, userExcluded = false))
+        // Already skipped as a sensitive site: the entry would change nothing.
+        val sensitive = SiteCheck(decrypted = false, filteringActive = true, reasons = listOf(SiteReason("never_decrypt", null, null)))
+        assertFalse(offersNeverDecrypt("site.example", on, sensitive, userExcluded = false))
+        // In the user's own list already, or page filtering off or not running.
+        assertFalse(offersNeverDecrypt("site.example", on, decrypted, userExcluded = true))
+        assertFalse(offersNeverDecrypt("site.example", Settings(httpsFiltering = false), decrypted, userExcluded = false))
+        assertFalse(offersNeverDecrypt("site.example", on, null, userExcluded = false))
+        // Page filtering paused: the proxy runs but decrypts nothing, so there is nothing to leave out.
+        val paused = SiteCheck(decrypted = false, filteringActive = false, reasons = emptyList())
+        assertFalse(offersNeverDecrypt("site.example", on, paused, userExcluded = false))
+        assertFalse(offersNeverDecrypt(null, on, decrypted, userExcluded = false))
+    }
+
+    /** The protocol name wraps after its hyphens, never in the middle of "HTTPS". */
+    @Test
+    fun theProtocolNameWrapsOnlyAtItsHyphens() {
+        val label = Upstreams.pickerLabel(Upstreams.byId("cloudflare-doh"))
+        val hinted = Upstreams.wrappable(label)
+        assertEquals(label, hinted.replace("\u200B", ""))
+        assertTrue(hinted.contains("DNS-\u200Bover-\u200BHTTPS"))
+        assertEquals("Custom", Upstreams.wrappable("Custom"))
     }
 }

@@ -219,7 +219,7 @@ impl Stats {
             "total_queries": self.total_queries,
             "total_blocked": self.total_blocked,
             "history": self.history,
-            // How many of each top name's blocks were inside pages (shown as "N · M in pages").
+            // How many of each top name's blocks were inside pages.
             "top_blocked_page_counts": top_blocked
                 .iter()
                 .filter_map(|(n, _)| self.top_in_pages.get(*n).map(|p| (*n, *p)))

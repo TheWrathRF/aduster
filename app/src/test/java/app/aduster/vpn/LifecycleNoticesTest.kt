@@ -39,4 +39,46 @@ class LifecycleNoticesTest {
         assertEquals(BootAction.NONE, bootAction(enabled = false, consented = false))
         assertEquals(BootAction.NONE, bootAction(enabled = false, consented = true))
     }
+
+    /**
+     * A boot that cannot start protection (Android refuses a foreground start from the
+     * background, the settings cannot be read) is reported and ends the broadcast: nothing
+     * escapes from the coroutine, which would end the process. Only a refused start is a stop the
+     * user is told about: with unreadable settings it is not known that protection was on.
+     */
+    @Test
+    fun aBootThatCannotStartReportsAndFinishes() {
+        for (broken in listOf("start", "settings")) {
+            val events = mutableListOf<String>()
+            kotlinx.coroutines.runBlocking {
+                restoreAfterBoot(
+                    enabled = { if (broken == "settings") throw java.io.IOException("unreadable") else true },
+                    consented = { true },
+                    start = { throw SecurityException("not allowed") },
+                    askConsent = { events += "consent" },
+                    failed = { e, refused -> events += "failed ${e.javaClass.simpleName}${if (refused) " refused" else ""}" },
+                    finish = { events += "finish" },
+                )
+            }
+            assertEquals(broken, listOf("failed ${if (broken == "start") "SecurityException refused" else "IOException"}", "finish"), events)
+        }
+        // Nothing to restore: nothing started, one finish.
+        val quiet = mutableListOf<String>()
+        kotlinx.coroutines.runBlocking {
+            restoreAfterBoot({ false }, { true }, { quiet += "start" }, { quiet += "consent" }, { _, _ -> quiet += "failed" }, { quiet += "finish" })
+        }
+        assertEquals(listOf("finish"), quiet)
+    }
+
+    /**
+     * Strict Private DNS is reported while protection is off too (no monitor then): it sends
+     * queries around the tunnel on its own, and Diagnostics showed "Off" with it on.
+     */
+    @Test
+    fun strictPrivateDnsIsReportedWhileProtectionIsOff() {
+        assertEquals("monitor says on", true, privateDnsStrictOf(true) { false })
+        assertEquals("monitor says off", false, privateDnsStrictOf(false) { true })
+        assertEquals("no monitor: the system's answer", true, privateDnsStrictOf(null) { true })
+        assertEquals(false, privateDnsStrictOf(null) { false })
+    }
 }

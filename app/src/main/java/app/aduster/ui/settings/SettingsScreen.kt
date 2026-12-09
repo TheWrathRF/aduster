@@ -192,7 +192,7 @@ fun SettingsScreen(vm: MainViewModel, open: (Sub) -> Unit) {
             "DNS server",
             Upstreams.presets,
             Upstreams.byId(s.upstream),
-            label = { Upstreams.pickerLabel(it) },
+            label = { Upstreams.wrappable(Upstreams.pickerLabel(it)) },
             detail = { Upstreams.pickerDetail(it) },
             onDismiss = { dialog = null },
         ) { preset ->

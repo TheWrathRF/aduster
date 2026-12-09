@@ -32,6 +32,7 @@ class ListDownloadLimitsTest {
     fun up() {
         // The local test server is a local address: every test here sets what it refuses itself.
         FilterUpdater.refuse = { null }
+        FilterUpdater.ownNetworks = { emptyList() }
         server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
         server.createContext("/") { ex ->
             try {
@@ -63,6 +64,7 @@ class ListDownloadLimitsTest {
         server.stop(0)
         tmp.deleteRecursively()
         FilterUpdater.refuse = { null }
+        FilterUpdater.ownNetworks = { emptyList() }
     }
 
     /**
@@ -129,6 +131,50 @@ class ListDownloadLimitsTest {
     }
 
     /**
+     * Only the links a LAN can be on (Wi-Fi, Ethernet) name this phone's own network: a mobile
+     * link whose modem reports a public address with a short or classful prefix would otherwise
+     * refuse every list host in that range, for good.
+     */
+    @Test
+    fun onlyAWifiOrEthernetLinkNamesThisPhonesOwnNetwork() {
+        val none: (String) -> List<InetAddress> = { throw UnknownHostException(it) }
+        val before = FilterUpdater.networkLinks
+        try {
+            FilterUpdater.ownNetworks = FilterUpdater.ownLanNetworks
+            FilterUpdater.networkLinks = {
+                listOf(
+                    FilterUpdater.OwnLink(lan = false, addresses = listOf(InetAddress.getByName("93.184.0.7") to 16)),
+                    FilterUpdater.OwnLink(lan = true, addresses = listOf(InetAddress.getByName("203.0.113.5") to 24)),
+                )
+            }
+            assertNull("a host in the mobile link's range", FilterUpdater.refusedTarget(URL("https://93.184.216.99/l.txt"), none))
+            assertNotNull("a host on the Wi-Fi network", FilterUpdater.refusedTarget(URL("https://203.0.113.99/l.txt"), none))
+        } finally {
+            FilterUpdater.networkLinks = before
+        }
+    }
+
+    /**
+     * A device on this phone's own network is refused by its address even when that address is
+     * a global one (a router that hands out its provider's IPv6 prefix, or a public IPv4 range
+     * on the LAN): the phone's own interfaces say which network that is.
+     */
+    @Test
+    fun anAddressOnThisPhonesOwnNetworkIsRefused() {
+        val none: (String) -> List<InetAddress> = { throw UnknownHostException(it) }
+        FilterUpdater.ownNetworks = { listOf(InetAddress.getByName("2001:db8:1:2::5") to 64, InetAddress.getByName("93.184.216.5") to 24, InetAddress.getByName("fe80::1") to 64) }
+        assertNotNull("a device in the same /64", FilterUpdater.refusedTarget(URL("https://[2001:db8:1:2::abcd]/l.txt"), none))
+        assertNotNull("a name that resolves into it", FilterUpdater.refusedTarget(URL("https://nas.example/l.txt")) { listOf(InetAddress.getByName("2001:db8:1:2:aaaa:bbbb:cccc:dddd")) })
+        assertNotNull("a public IPv4 range on the LAN", FilterUpdater.refusedTarget(URL("https://93.184.216.99/l.txt"), none))
+        assertNull("another /64", FilterUpdater.refusedTarget(URL("https://[2001:db8:1:3::1]/l.txt"), none))
+        assertNull("another IPv4 range", FilterUpdater.refusedTarget(URL("https://93.184.217.1/l.txt"), none))
+        // An interface address with a short prefix (a default-route style /0, a /16 of IPv6) names no LAN.
+        FilterUpdater.ownNetworks = { listOf(InetAddress.getByName("2001:db8::5") to 16, InetAddress.getByName("93.184.216.5") to 0) }
+        assertNull(FilterUpdater.refusedTarget(URL("https://[2606:4700::1111]/l.txt"), none))
+        assertNull(FilterUpdater.refusedTarget(URL("https://203.0.113.9/l.txt"), none))
+    }
+
+    /**
      * A host the connection reads differently from this check is refused: Android's HTTP stack
      * decodes a percent-encoded host (`%31%32%37.0.0.1` is 127.0.0.1) and ends the host at a
      * backslash (`127.0.0.1\@lists.example` goes to 127.0.0.1), where `java.net.URL` saw a name
@@ -182,6 +228,22 @@ class ListDownloadLimitsTest {
         assertEquals(listOf("Refused"), r.failed)
         assertEquals(0, r.unreachable)
         assertFalse(FilterJobs.retryAfter(r))
+    }
+
+    /**
+     * Only a refusal Aduster itself made is permanent: a connection error's text may say
+     * "refused" too, and that one is worth trying again.
+     */
+    @Test
+    fun onlyAdustersOwnRefusalIsAPermanentFailure() {
+        assertTrue(FilterUpdater.permanentFailure("refused: a local or private address"))
+        assertTrue(FilterUpdater.permanentFailure("refused: not a plain host name"))
+        assertTrue(FilterUpdater.permanentFailure("part.txt: refused: a local or private address"))
+        assertFalse(FilterUpdater.permanentFailure("Connection refused: connect"))
+        assertFalse(FilterUpdater.permanentFailure("part.txt: Connection refused: connect"))
+        assertFalse(FilterUpdater.permanentFailure("Failed to connect to lists.example/93.184.216.34:443 (Connection refused)"))
+        assertFalse(FilterUpdater.permanentFailure("HTTP 503"))
+        assertFalse(FilterUpdater.permanentFailure(null))
     }
 
     /** A redirect is followed only to a target that would be accepted on its own: the refused one is never asked. */

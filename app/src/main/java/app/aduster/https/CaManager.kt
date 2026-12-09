@@ -41,9 +41,9 @@ object CaManager {
     @Volatile
     private var cachedCert: Pair<Long, String>? = null
 
-    /** AndroidCAStore alias under which our certificate was last found. */
+    /** The fingerprint of our certificate and the AndroidCAStore alias under which it was last found. */
     @Volatile
-    private var alias: String? = null
+    private var alias: Pair<String, String>? = null
 
     private fun dir(ctx: Context) = File(ctx.filesDir, "ca").apply { mkdirs() }
     private fun certFile(ctx: Context) = File(dir(ctx), "ca.pem")
@@ -171,27 +171,46 @@ object CaManager {
         rememberedTrust(lastTrusted, fingerprint) ?: false
     }
 
-    /** True once the user has installed our certificate as a trusted user CA (full scan). */
-    fun isInstalled(ctx: Context): Boolean {
-        val ours = certDer(ctx) ?: return false
-        return trustState(fingerprintOf(ours)) {
-            val ks = KeyStore.getInstance("AndroidCAStore").apply { load(null) }
-            val found = ks.aliases().asSequence()
-                .filter { it.startsWith("user:") }
-                .firstOrNull { (ks.getCertificate(it) as? X509Certificate)?.encoded?.contentEquals(ours) == true }
-            alias = found
+    /** The trust store's user certificates, as [installed] reads them (the system's, or a stand-in in tests). */
+    internal interface CertStore {
+        fun userAliases(): Sequence<String>
+        fun certAt(alias: String): ByteArray?
+    }
+
+    private object SystemStore : CertStore {
+        private val ks by lazy { KeyStore.getInstance("AndroidCAStore").apply { load(null) } }
+        override fun userAliases() = ks.aliases().asSequence().filter { it.startsWith("user:") }
+        override fun certAt(alias: String) = (ks.getCertificate(alias) as? X509Certificate)?.encoded
+    }
+
+    /**
+     * Whether [ours] (DER) is in [store]: [full] scans every user certificate, otherwise the
+     * alias found last time is looked at first, and only when it was found for this certificate.
+     * An alias that does not hold it (a new certificate, or the store numbered its certificates
+     * again) is looked for in the whole store before the certificate is called missing.
+     * Remembers the alias, and the answer for the certificate's fingerprint (see [trustState]).
+     */
+    internal fun installed(ours: ByteArray, full: Boolean, store: CertStore): Boolean {
+        val fp = fingerprintOf(ours)
+        return trustState(fp) {
+            val known = if (full) null else alias?.takeIf { it.first == fp }?.second
+            val found = known?.takeIf { store.certAt(it)?.contentEquals(ours) == true }
+                ?: store.userAliases().firstOrNull { store.certAt(it)?.contentEquals(ours) == true }
+            alias = found?.let { fp to it }
             found != null
         }
     }
 
+    /** True once the user has installed our certificate as a trusted user CA (full scan). */
+    fun isInstalled(ctx: Context): Boolean {
+        val ours = certDer(ctx) ?: return false
+        return installed(ours, full = true, SystemStore)
+    }
+
     /** Cheap re-check: looks only at the alias found last time (falls back to a full scan). */
     fun stillInstalled(ctx: Context): Boolean {
-        val a = alias ?: return isInstalled(ctx)
         val ours = certDer(ctx) ?: return false
-        return trustState(fingerprintOf(ours)) {
-            val ks = KeyStore.getInstance("AndroidCAStore").apply { load(null) }
-            (ks.getCertificate(a) as? X509Certificate)?.encoded?.contentEquals(ours) == true
-        }
+        return installed(ours, full = false, SystemStore)
     }
 
     /**

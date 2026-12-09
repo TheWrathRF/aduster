@@ -1,6 +1,8 @@
 package app.aduster.filters
 
 import android.content.Context
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import app.aduster.core.NativeCore
 import app.aduster.settings.Settings
 import app.aduster.settings.DeviceProfile
@@ -58,7 +60,8 @@ object FilterUpdater {
     /**
      * Lists come over https from public addresses only: an added list's address, or a redirect,
      * must not reach this phone, its network or a private range (a router's or a printer's page).
-     * A name is resolved and refused if any of its addresses is local; one that does not resolve
+     * A name is resolved and refused if any of its addresses is local, or is on a network this
+     * phone is on (see [onThisPhonesNetwork]); one that does not resolve
      * is left to fail as a download. (The download resolves the name again: a name whose
      * answer changes in between is not caught here.)
      */
@@ -83,8 +86,67 @@ object FilterUpdater {
                 return null
             }
         }
-        return if (addrs.any(::isLocalAddress)) "refused: a local or private address" else null
+        return if (addrs.any(::isLocalAddress) || addrs.any(::onThisPhonesNetwork)) "refused: a local or private address" else null
     }
+
+    /**
+     * Whether [a] is on a network one of this phone's interfaces is on: a device of the home
+     * network that has a global address (an IPv6 prefix from the provider, a public IPv4 range).
+     * Prefixes shorter than a LAN's (IPv4 /8, IPv6 /32) name no network of devices.
+     */
+    private fun onThisPhonesNetwork(a: java.net.InetAddress): Boolean = ownNetworks().any { (own, prefix) ->
+        val x = a.address
+        val y = own.address
+        x.size == y.size && prefix >= (if (x.size == 4) 8 else 32) && prefix <= x.size * 8 && sharesPrefix(x, y, prefix)
+    }
+
+    private fun sharesPrefix(x: ByteArray, y: ByteArray, bits: Int): Boolean {
+        val whole = bits / 8
+        for (i in 0 until whole) if (x[i] != y[i]) return false
+        val rest = bits % 8
+        if (rest == 0) return true
+        val mask = (0xFF shl (8 - rest)) and 0xFF
+        return (x[whole].toInt() and mask) == (y[whole].toInt() and mask)
+    }
+
+    /** One of this phone's network links: whether it is a LAN-type link, and its addresses with their prefix lengths. */
+    internal class OwnLink(val lan: Boolean, val addresses: List<Pair<java.net.InetAddress, Int>>)
+
+    /**
+     * The networks to refuse as this phone's own: the addresses of its Wi-Fi and Ethernet links.
+     * A mobile link is left out: no LAN is on it, and a modem that reports a public address with a
+     * short or classful prefix would make every list host in that range refused for good.
+     */
+    internal fun lanAddresses(links: List<OwnLink>): List<Pair<java.net.InetAddress, Int>> = links.filter { it.lan }.flatMap { it.addresses }
+
+    /** The context of the update that runs (for the connectivity service); null before the first. */
+    @Volatile
+    private var appContext: Context? = null
+
+    /**
+     * This phone's links, each marked as Wi-Fi or Ethernet or not (tests replace it). The VPN's own
+     * link is no LAN link (its address is local anyway). Nothing is known without a context or when
+     * the system will not say: then no network is named, as when the interfaces cannot be listed.
+     */
+    @Volatile
+    internal var networkLinks: () -> List<OwnLink> = {
+        val cm = appContext?.getSystemService(ConnectivityManager::class.java)
+        runCatching {
+            @Suppress("DEPRECATION")
+            cm?.allNetworks.orEmpty().mapNotNull { n ->
+                val caps = cm?.getNetworkCapabilities(n) ?: return@mapNotNull null
+                val lan = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN) &&
+                    (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) || caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET))
+                OwnLink(lan, cm.getLinkProperties(n)?.linkAddresses.orEmpty().map { it.address to it.prefixLength })
+            }
+        }.getOrDefault(emptyList())
+    }
+
+    internal val ownLanNetworks: () -> List<Pair<java.net.InetAddress, Int>> = { lanAddresses(networkLinks()) }
+
+    /** The networks this phone is on, with their prefix lengths (tests replace it). */
+    @Volatile
+    internal var ownNetworks: () -> List<Pair<java.net.InetAddress, Int>> = ownLanNetworks
 
     private val IPV4_LITERAL = Regex("""^\d{1,3}(\.\d{1,3}){3}$""")
     private val PLAIN_HOST = Regex("""^[A-Za-z0-9.-]+$""")
@@ -98,7 +160,13 @@ object FilterUpdater {
      * first ("part.txt: ...").
      */
     internal fun permanentFailure(reason: String?): Boolean =
-        reason != null && (reason.contains(REFUSED_PREFIX) || reason.endsWith(PARTS_TOO_LARGE) || reason.endsWith(LIST_TOO_LARGE) || reason.endsWith(TOO_MANY_REDIRECTS))
+        reason != null && (ownRefusal(reason) || reason.endsWith(PARTS_TOO_LARGE) || reason.endsWith(LIST_TOO_LARGE) || reason.endsWith(TOO_MANY_REDIRECTS))
+
+    /**
+     * Aduster's own refusal ([refusedTarget]): its text begins with [REFUSED_PREFIX], after the
+     * part's name when a part failed. A connection error that says "refused" somewhere is not it.
+     */
+    private fun ownRefusal(reason: String): Boolean = reason.startsWith(REFUSED_PREFIX) || reason.substringAfter(": ", "").startsWith(REFUSED_PREFIX)
 
     private const val REFUSED_PREFIX = "refused: "
     private const val LIST_TOO_LARGE = "list larger than 64 MiB"
@@ -160,7 +228,7 @@ object FilterUpdater {
      * Bumped whenever the native page-filter compiler changes what it produces, so an app
      * update rebuilds the engine even when no list changed.
      */
-    private const val WEB_FORMAT = 12
+    private const val WEB_FORMAT = 13
     /**
      * The DNS table's format (the matcher's `TABLE_VERSION`): stored with the table's signature,
      * so an app update that changes it rebuilds the table instead of loading one it cannot read.
@@ -215,8 +283,12 @@ object FilterUpdater {
         private val all = Semaphore(total)
         private val hosts = java.util.concurrent.ConcurrentHashMap<String, Semaphore>()
 
+        /** How many times a permit was taken (tests count what holds one). */
+        val runs = java.util.concurrent.atomic.AtomicInteger()
+
         suspend fun <T> run(url: String, block: () -> T): T {
             val host = runCatching { URL(url).host }.getOrDefault("")
+            runs.incrementAndGet()
             return hosts.computeIfAbsent(host) { Semaphore(perHost) }.withPermit { all.withPermit { block() } }
         }
     }
@@ -266,13 +338,19 @@ object FilterUpdater {
     }
 
     /**
-     * Not on disk, downloaded from a URL the catalog no longer uses, or without a part it pulls
-     * in with `!#include` (its first download failed: the list is not whole). Aduster's own lists
-     * come with the app (copied out when the page engine is compiled); a bundled list's first-run
-     * copy counts as there.
+     * Not on disk (unless its last download failed in a way trying again soon cannot change, see
+     * [permanentFailure]: a list over the size limit would be downloaded at every app open),
+     * downloaded from a URL the catalog no longer uses, or without a part it pulls in with
+     * `!#include` (its first download failed: the list is not whole). Aduster's own lists come
+     * with the app (copied out when the page engine is compiled); a bundled list's first-run copy
+     * (no URL in meta.json) counts as there.
      */
-    private fun isMissing(l: FilterList, meta: FilterMeta, store: FilterStore): Boolean =
-        l.asset == null && (!store.raw(l.id).exists() || (!l.bundled && meta.lists[l.id]?.url.let { it != null && it != l.url }) || partMissing(l, meta, store))
+    private fun isMissing(l: FilterList, meta: FilterMeta, store: FilterStore): Boolean {
+        if (l.asset != null) return false
+        val m = meta.lists[l.id]
+        val absent = !store.raw(l.id).exists() && !permanentFailure(m?.error)
+        return absent || (m?.url.let { it != null && it != l.url }) || partMissing(l, meta, store)
+    }
 
     /**
      * A part [l] pulls in, or a part of a part (as deep as [fetchParts] goes), that would be
@@ -336,6 +414,7 @@ object FilterUpdater {
         // would record each other's files with the wrong facts or remove each other's parts. The
         // second waits; it then finds the lists just checked.
         updating.withLock {
+            appContext = context.applicationContext
             val store = FilterStore(context)
             updateStore(
                 store = store,
@@ -350,7 +429,7 @@ object FilterUpdater {
             )
         }
 
-    private val updating = java.util.concurrent.locks.ReentrantLock()
+    internal val updating = java.util.concurrent.locks.ReentrantLock()
 
     internal fun updateStore(
         store: FilterStore,
@@ -484,12 +563,13 @@ object FilterUpdater {
         // Validators only count for the URL they came from; what is known of the stored file
         // holds whatever URL it came from.
         val same = prev?.takeIf { it.url == l.url }
-        val r = limits.run(l.url) {
-            // A list that names its patches is brought up to date by them; a full download when
-            // that does not work out, and every few days anyway.
-            (if (same != null && raw.exists()) patched(l.url, raw, same, now) else null)
-                ?: fetch(l.url, raw, same?.etag, same?.lastModified, prev?.scan, same?.let { Held(it.heldBack, it.heldRules, it.heldSince) } ?: Held(), now)
-        }
+        // A list that names its patches is brought up to date by them; a full download when
+        // that does not work out, and every few days anyway. Each answer awaited holds a place
+        // (see [Limits]); applying a patch does not.
+        val r = (if (same != null && raw.exists()) patched(limits, l.url, raw, same, now) else null)
+            ?: limits.run(l.url) {
+                fetch(l.url, raw, same?.etag, same?.lastModified, prev?.scan, same?.let { Held(it.heldBack, it.heldRules, it.heldSince) } ?: Held(), now)
+            }
         val inc = if (r !is Fetch.Failed && r !is Fetch.Shrunk && raw.exists()) {
             val names = when (r) {
                 is Fetch.Updated -> r.scan.includes
@@ -621,7 +701,7 @@ object FilterUpdater {
     fun compile(context: Context, readSettings: suspend () -> Settings, force: Boolean = false): Boolean {
         val store = FilterStore(context)
         // A compile job also clears what a cut-short write left (an update does it in cleanup).
-        return store.locked {
+        return exclusive(store) {
             store.removeLeftovers()
             compileLocked(context, store, runBlocking { readSettings() }, force)
         }
@@ -629,12 +709,19 @@ object FilterUpdater {
 
     fun compileWeb(context: Context, readSettings: suspend () -> Settings, force: Boolean = false): Boolean {
         val store = FilterStore(context)
-        return store.locked {
+        return exclusive(store) {
             store.removeLeftovers()
             val settings = runBlocking { readSettings() }
             webWanted(context, settings) && compileWebLocked(context, store, settings, force)
         }
     }
+
+    /**
+     * [block] with no update running and under the store's lock (see [FilterStore.locked]): a
+     * compile waits for an update, which compiles what it downloaded itself, instead of running
+     * in the middle of its downloads. The same order as [update] takes them.
+     */
+    internal fun <T> exclusive(store: FilterStore, block: () -> T): T = updating.withLock { store.locked(block) }
 
     /**
      * Removes files and metadata of lists that are no longer in the catalog or custom lists, and
@@ -729,12 +816,17 @@ object FilterUpdater {
         if (left.get() < 0) error = PARTS_TOO_LARGE
         // Files the list no longer includes (a download of a concurrent update is left alone).
         dir.listFiles()?.forEach {
-            val part = it.name.contains(".part")
-            if ((!part && it.name !in parts) || (part && now - it.lastModified() > RECHECK_MS)) it.delete()
+            if (it.name in parts) return@forEach
+            if (!isDownloadTemp(it.name) || now - it.lastModified() > RECHECK_MS) it.delete()
         }
         if (parts.keys != prev.keys) changed = true
         Includes(parts, changed, error, unreachable)
     }
+
+    /** A download's temporary file: the file's name, ".part-" and the download's numbers (see [fetch]). */
+    private fun isDownloadTemp(name: String) = TEMP_NAME.containsMatchIn(name)
+
+    private val TEMP_NAME = Regex("""\.part-\d+-\d+-\d+$""")
 
     /** [stored] if it still describes [f] (same size), else [f] read once. */
     private fun scanOf(f: File, stored: FileScan?): FileScan = stored?.takeIf { it.describes(f) } ?: scanFile(f)
@@ -1142,7 +1234,7 @@ object FilterUpdater {
      * too long ago, a patch that does not apply or whose result fails the list's checksum, a
      * result that looks wrong (the shrink guard's measure), or a network error.
      */
-    private fun patched(url: String, raw: File, prev: ListMeta, now: Long): Fetch? {
+    private suspend fun patched(limits: Limits, url: String, raw: File, prev: ListMeta, now: Long): Fetch? {
         if (now - prev.fullAt > FULL_EVERY_MS) return null
         val head = raw.inputStream().use { it.readNBytes(4096) }.decodeToString()
         var path = DiffUpdates.diffPath(head) ?: return null
@@ -1159,7 +1251,8 @@ object FilterUpdater {
         // reads the whole list).
         var unchecked = false
         for (n in 0 until MAX_PATCHES) {
-            val body = patchBody(DiffUpdates.patchUrl(url, path) ?: return null) ?: return null
+            val patchUrl = DiffUpdates.patchUrl(url, path) ?: return null
+            val body = limits.run(patchUrl) { patchBody(patchUrl) } ?: return null
             if (body.isEmpty()) break
             if (far) return null
             val (sha, rcs) = DiffUpdates.split(body)

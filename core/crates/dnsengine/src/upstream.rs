@@ -14,7 +14,7 @@ use std::collections::HashMap;
 use std::io::{self, ErrorKind};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt, WriteHalf};
 use tokio::net::{TcpStream, UdpSocket};
@@ -705,6 +705,8 @@ pub struct Doh {
     in_flight: std::sync::atomic::AtomicUsize,
     /// The addresses of the resolver's name (see [`NameCache`]).
     names: NameCache,
+    /// How long the watcher waits between looks (`IDLE_CLOSE`; shorter in tests).
+    idle_close: Duration,
 }
 
 /// An open DoH connection: its sender, its number and the network it was made on. Dropping it
@@ -715,11 +717,16 @@ struct DohConn {
     task: tokio::task::AbortHandle,
     n: u64,
     net: u64,
+    /// Set when the connection is retired: queries already on it are left to finish, and the
+    /// connection ends by itself when the last of them has (nothing holds a sender after that).
+    retired: bool,
 }
 
 impl Drop for DohConn {
     fn drop(&mut self) {
-        self.task.abort();
+        if !self.retired {
+            self.task.abort();
+        }
     }
 }
 
@@ -737,6 +744,20 @@ impl Watcher {
             return;
         }
         *g = Some(tokio::spawn(task()));
+    }
+
+    /// The watcher's own end: it goes when `nothing_left` says so, decided with the watcher's
+    /// lock held. A connection dialled meanwhile is stored before it asks [`Watcher::ensure`]
+    /// for a watcher, so either `nothing_left` sees it (the watcher goes on) or `ensure` comes
+    /// after this and starts a new one: never a connection with no watcher. Returns whether
+    /// the watcher ended.
+    fn end_if(&self, nothing_left: impl FnOnce() -> bool) -> bool {
+        let mut g = self.0.lock();
+        if !nothing_left() {
+            return false;
+        }
+        *g = None;
+        true
     }
 }
 
@@ -773,6 +794,7 @@ impl Doh {
             network: new_net(),
             in_flight: std::sync::atomic::AtomicUsize::new(0),
             names: NameCache::default(),
+            idle_close: IDLE_CLOSE,
         })
     }
 
@@ -818,7 +840,7 @@ impl Doh {
             let n = self.dials.fetch_add(1, Ordering::Relaxed) + 1;
             // Stored before the network is looked at again: a change from now on finds it and
             // closes it, and one that came as the dial ended is seen below.
-            *self.conn.lock() = Some(DohConn { sender: s.clone(), task: task.abort_handle(), n, net: on });
+            *self.conn.lock() = Some(DohConn { sender: s.clone(), task: task.abort_handle(), n, net: on, retired: false });
             self.watch_idle();
             if on == current_net(&self.network) {
                 return Ok((n, on, s));
@@ -855,6 +877,18 @@ impl Doh {
         }
     }
 
+    /// Takes connection number `n` out of use for new queries without stopping it: the queries
+    /// already on it (streams of one h2 connection) finish. Used when its server answered a
+    /// query with an error that another connection to the same address may not give.
+    fn retire(&self, n: u64) {
+        let mut g = self.conn.lock();
+        if g.as_ref().is_some_and(|c| c.n == n)
+            && let Some(mut c) = g.take()
+        {
+            c.retired = true;
+        }
+    }
+
     fn close_idle(&self) {
         self.close_if_idle(CLOSE_ON_SCREEN_OFF_MS);
     }
@@ -864,8 +898,8 @@ impl Doh {
         let me = self.clone();
         self.watcher.ensure(move || async move {
             loop {
-                tokio::time::sleep(IDLE_CLOSE).await;
-                if me.close_if_idle(IDLE_CLOSE.as_millis() as u64) {
+                tokio::time::sleep(me.idle_close).await;
+                if me.close_if_idle(me.idle_close.as_millis() as u64) && me.watcher.end_if(|| me.conn.lock().is_none()) {
                     return;
                 }
             }
@@ -898,9 +932,13 @@ impl Doh {
                 .header(hyper::header::ACCEPT, "application/dns-message")
                 .body(Full::new(body.clone()))
                 .map_err(io::Error::other)?;
+            // The status the server answered with when it was not 200 (0 until then): the
+            // connection works, but the answer is the server's own.
+            let status = AtomicU16::new(0);
             let attempt = async {
                 let resp = s.send_request(req).await.map_err(|e| io::Error::other(e.to_string()))?;
                 if resp.status() != hyper::StatusCode::OK {
+                    status.store(resp.status().as_u16(), Ordering::Relaxed);
                     return Err(io::Error::other(format!("doh status {}", resp.status())));
                 }
                 // No DNS message is longer (the body was read whole, however large).
@@ -933,7 +971,15 @@ impl Doh {
                 Ok(Err(e)) => last = e,
                 Err(_) => last = io::Error::new(ErrorKind::TimedOut, "doh timeout"),
             }
-            self.forget(n);
+            match status.load(Ordering::Relaxed) {
+                0 => self.forget(n),
+                // 421 asks for another connection (RFC 9110), and a server error may be one
+                // frontend of many: this connection takes no new query, and the retry dials.
+                // Queries already waiting on it are left to finish.
+                421 | 500..=599 => self.retire(n),
+                // The server's answer to this query: asking again gets the same.
+                _ => return Err(last),
+            }
         }
         Err(last)
     }
@@ -995,6 +1041,8 @@ pub struct Dot {
     in_flight: std::sync::atomic::AtomicUsize,
     /// The addresses of the resolver's name (see [`NameCache`]).
     names: NameCache,
+    /// How long the watcher waits between looks (`IDLE_CLOSE`; shorter in tests).
+    idle_close: Duration,
 }
 
 impl Dot {
@@ -1013,6 +1061,7 @@ impl Dot {
             network: new_net(),
             in_flight: std::sync::atomic::AtomicUsize::new(0),
             names: NameCache::default(),
+            idle_close: IDLE_CLOSE,
         }
     }
 
@@ -1109,8 +1158,8 @@ impl Dot {
         let me = self.clone();
         self.watcher.ensure(move || async move {
             loop {
-                tokio::time::sleep(IDLE_CLOSE).await;
-                if me.close_if_idle(IDLE_CLOSE.as_millis() as u64).await {
+                tokio::time::sleep(me.idle_close).await;
+                if me.close_if_idle(me.idle_close.as_millis() as u64).await && me.watcher.end_if(|| me.conn.lock().is_none()) {
                     return;
                 }
             }
@@ -1230,6 +1279,16 @@ impl Upstream {
         match self {
             Upstream::Doh(d) => d.dials.load(Ordering::Relaxed),
             _ => 0,
+        }
+    }
+
+    /// The number of the network the encrypted resolver's connections belong to (0 for the
+    /// others): it changes whenever they are closed for a network change.
+    pub(crate) fn network_number(&self) -> u64 {
+        match self {
+            Upstream::System => 0,
+            Upstream::Doh(d) => current_net(&d.network),
+            Upstream::Dot(d) => current_net(&d.network),
         }
     }
 
@@ -1575,6 +1634,11 @@ mod tests {
     /// IPv4-only network the IPv4 ones, and on both the families take turns.
     #[tokio::test]
     async fn the_networks_family_is_dialled_first() {
+        // The order itself needs no network: checked before the test that may find no IPv6.
+        assert_eq!(dial_order(&[a("192.0.2.1"), a("192.0.2.2"), a("::1"), a("::2")], (true, true)), [a("192.0.2.1"), a("::1"), a("192.0.2.2"), a("::2")]);
+        assert_eq!(dial_order(&[a("::1"), a("192.0.2.1"), a("192.0.2.2")], (true, true)), [a("::1"), a("192.0.2.1"), a("192.0.2.2")]);
+        assert_eq!(dial_order(&[a("::1"), a("192.0.2.1")], (true, false)), [a("192.0.2.1"), a("::1")]);
+        assert_eq!(dial_order(&[a("192.0.2.1"), a("::1")], (false, false)), [a("192.0.2.1"), a("::1")]);
         let ck = rcgen::generate_simple_self_signed(vec!["dns.test".into()]).unwrap();
         let cert = ck.cert.der().clone();
         let key = rustls_pki_types::PrivateKeyDer::try_from(ck.signing_key.serialize_der()).unwrap();
@@ -1615,10 +1679,6 @@ mod tests {
         tls_connect("dns.test", port, &bootstrap, (true, true), &connector, &NameCache::default(), 0).await.unwrap();
         let both = t0.elapsed();
         assert!(both >= NEXT_ADDRESS_AFTER && both < NEXT_ADDRESS_AFTER * 2, "both families take turns: took {both:?}");
-        assert_eq!(dial_order(&[a("192.0.2.1"), a("192.0.2.2"), a("::1"), a("::2")], (true, true)), [a("192.0.2.1"), a("::1"), a("192.0.2.2"), a("::2")]);
-        assert_eq!(dial_order(&[a("::1"), a("192.0.2.1"), a("192.0.2.2")], (true, true)), [a("::1"), a("192.0.2.1"), a("192.0.2.2")]);
-        assert_eq!(dial_order(&[a("::1"), a("192.0.2.1")], (true, false)), [a("192.0.2.1"), a("::1")]);
-        assert_eq!(dial_order(&[a("192.0.2.1"), a("::1")], (false, false)), [a("192.0.2.1"), a("::1")]);
     }
 
     fn a(ip: &str) -> SocketAddr {
@@ -2132,7 +2192,9 @@ mod tests {
     /// A dial still running on the old network when the phone moves is given up: its failure
     /// does not refuse lookups on the new network for 3 s, and nobody waits for it. The test
     /// server holds every connection made before `works` is set (the old network's), and
-    /// answers the rest.
+    /// answers the rest. The test goes on when the server has accepted a connection, never after
+    /// a pause: `works` is set once the new network's first attempt is held, so only the backup
+    /// attempt (a second later) can be answered.
     #[tokio::test]
     async fn a_dial_on_the_old_network_does_not_hold_the_new_one() {
         for dot in [false, true] {
@@ -2141,10 +2203,15 @@ mod tests {
             let port = l.local_addr().unwrap().port();
             let works = Arc::new(AtomicBool::new(false));
             let w = works.clone();
+            let held = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let held_changed = Arc::new(tokio::sync::Notify::new());
+            let (h, hc) = (held.clone(), held_changed.clone());
             tokio::spawn(async move {
                 loop {
                     let Ok((s, _)) = l.accept().await else { return };
                     if !w.load(Ordering::SeqCst) {
+                        h.fetch_add(1, Ordering::SeqCst);
+                        hc.notify_one();
                         tokio::spawn(async move {
                             tokio::time::sleep(Duration::from_secs(20)).await;
                             drop(s);
@@ -2190,15 +2257,31 @@ mod tests {
             let t0 = std::time::Instant::now();
             let u = up.clone();
             let first = tokio::spawn(async move { u.exchange(&[], &dns::build_query(0x7101, "a.test", dns::TYPE_A)).await });
-            // The phone moves; the new network carries traffic a moment later.
-            tokio::time::sleep(Duration::from_millis(200)).await;
+            let wait_held = |n: usize| {
+                let (held, changed) = (held.clone(), held_changed.clone());
+                async move {
+                    loop {
+                        let changed = changed.notified();
+                        if held.load(Ordering::SeqCst) >= n {
+                            return;
+                        }
+                        changed.await;
+                    }
+                }
+            };
+            // The old network's dial is in flight; the phone moves, and the new network carries
+            // traffic once its first attempt is held.
+            wait_held(1).await;
             up.reset_connections(true);
-            tokio::time::sleep(Duration::from_millis(900)).await;
+            let u = up.clone();
+            let second = tokio::spawn(async move { u.exchange(&[], &dns::build_query(0x7102, "b.test", dns::TYPE_A)).await });
+            wait_held(2).await;
             works.store(true, Ordering::SeqCst);
-            let r = up.exchange(&[], &dns::build_query(0x7102, "b.test", dns::TYPE_A)).await;
+            let r = second.await.unwrap();
             let took = t0.elapsed();
             assert!(r.is_ok(), "{}: the new network's lookup failed after {took:?}: {:?}", up.describe(), r.err());
-            assert!(took < Duration::from_millis(2500), "{}: took {took:?}", up.describe());
+            // Behind the old dial it would wait for that dial's whole attempt.
+            assert!(took < TLS_TIMEOUT, "{}: took {took:?}", up.describe());
             assert!(first.await.unwrap().is_ok(), "{}: the lookup asked during the move", up.describe());
         }
     }
@@ -2647,5 +2730,174 @@ mod tests {
         assert!(!closing.join().unwrap(), "DoH: closed after a query came");
         d.exchange(&dns::build_query(0x7a04, "b.test", dns::TYPE_A)).await.unwrap();
         assert_eq!(conns.load(Ordering::SeqCst), 1, "DoH: the connection was closed under the query");
+    }
+
+    /// A connection dialled while the idle watcher is closing the previous one (a DoT close waits
+    /// up to a second for the server) is watched too: it is closed when idle, not left open until
+    /// the screen goes off.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_connection_dialled_during_the_idle_close_is_watched() {
+        let (port, connector, _) = dot_server(Duration::ZERO, false).await;
+        let mut d = Dot::new("127.0.0.1", port, &[]);
+        d.connector = connector;
+        d.idle_close = Duration::from_millis(20);
+        let d = Arc::new(d);
+        d.exchange(&dns::build_query(0x7b01, "a.test", dns::TYPE_A)).await.unwrap();
+        // The server does not read the writer: the polite close waits (its second at most).
+        let first = d.conn.lock().as_ref().unwrap().0.clone();
+        let stuck = first.writer.lock().await;
+        // The watcher has taken the connection out and waits for the writer.
+        while d.conn.lock().is_some() {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        d.conn().await.unwrap();
+        drop(stuck);
+        // The new connection has been idle since it was made: its watcher closes it.
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while d.conn.lock().is_some() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("a connection dialled while the watcher closed the last one has no watcher");
+    }
+
+    /// A connection dialled right after the watcher closed the last one (its task may not have
+    /// ended yet) is watched, whichever comes first.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_connection_dialled_as_the_watcher_ends_is_watched() {
+        let (port, connector, _) = doh_server(Duration::ZERO).await;
+        let mut d = Doh::new(&format!("https://127.0.0.1:{port}/dns-query"), &[]).unwrap();
+        d.connector = connector;
+        d.idle_close = Duration::from_millis(5);
+        let d = Arc::new(d);
+        for i in 0..30u16 {
+            d.exchange(&dns::build_query(0x7c00 + i, "a.test", dns::TYPE_A)).await.unwrap();
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while d.conn.lock().is_some() {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("an idle connection was not closed");
+        }
+    }
+
+    /// A server's error status for one query leaves the connection, and the queries waiting on it,
+    /// alone: the connection works.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_doh_error_status_does_not_drop_other_queries_on_the_connection() {
+        let (l, acceptor, connector) = tls_pair("127.0.0.1:0", "127.0.0.1", b"h2").await;
+        let port = l.local_addr().unwrap().port();
+        let slow_seen = Arc::new(tokio::sync::Notify::new());
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        {
+            let (slow_seen, gate) = (slow_seen.clone(), gate.clone());
+            tokio::spawn(async move {
+                loop {
+                    let Ok((s, _)) = l.accept().await else { return };
+                    let (a, slow_seen, gate) = (acceptor.clone(), slow_seen.clone(), gate.clone());
+                    tokio::spawn(async move {
+                        let Ok(t) = a.accept(s).await else { return };
+                        let svc = hyper::service::service_fn(move |req: hyper::Request<hyper::body::Incoming>| {
+                            let (slow_seen, gate) = (slow_seen.clone(), gate.clone());
+                            async move {
+                                let mut r = req.into_body().collect().await?.to_bytes().to_vec();
+                                let name = dns::parse_query(&r).unwrap().name;
+                                if name.as_str() == "slow.test" {
+                                    slow_seen.notify_one();
+                                    gate.acquire().await.unwrap().forget();
+                                }
+                                let status = if name.as_str() == "bad.test" { 503 } else { 200 };
+                                r[2] |= 0x80;
+                                Ok::<_, hyper::Error>(
+                                    hyper::Response::builder()
+                                        .status(status)
+                                        .header("content-type", "application/dns-message")
+                                        .body(Full::new(Bytes::from(r)))
+                                        .unwrap(),
+                                )
+                            }
+                        });
+                        let _ = hyper::server::conn::http2::Builder::new(TokioExecutor::new()).serve_connection(TokioIo::new(t), svc).await;
+                    });
+                }
+            });
+        }
+        let mut d = Doh::new(&format!("https://127.0.0.1:{port}/dns-query"), &[]).unwrap();
+        d.connector = connector;
+        let d = Arc::new(d);
+        let slow = {
+            let d = d.clone();
+            tokio::spawn(async move { d.exchange(&dns::build_query(0x7d01, "slow.test", dns::TYPE_A)).await })
+        };
+        slow_seen.notified().await;
+        let bad = d.exchange(&dns::build_query(0x7d02, "bad.test", dns::TYPE_A)).await;
+        assert!(bad.unwrap_err().to_string().contains("doh status"));
+        gate.add_permits(8);
+        assert!(slow.await.unwrap().is_ok(), "the other query on the connection failed");
+        // The failing query asked again on a connection of its own, not on the one that said no.
+        assert_eq!(d.dials.load(Ordering::Relaxed), 2, "the retry of the failed query did not dial");
+    }
+
+    /// A DoH server whose first connection answers every query with `status` and whose later
+    /// ones answer 200.
+    async fn doh_server_failing_first(status: u16) -> (u16, TlsConnector) {
+        let (l, acceptor, connector) = tls_pair("127.0.0.1:0", "127.0.0.1", b"h2").await;
+        let port = l.local_addr().unwrap().port();
+        let accepted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        tokio::spawn(async move {
+            loop {
+                let Ok((s, _)) = l.accept().await else { return };
+                let first = accepted.fetch_add(1, Ordering::SeqCst) == 0;
+                let a = acceptor.clone();
+                tokio::spawn(async move {
+                    let Ok(t) = a.accept(s).await else { return };
+                    let svc = hyper::service::service_fn(move |req: hyper::Request<hyper::body::Incoming>| async move {
+                        let mut r = req.into_body().collect().await?.to_bytes().to_vec();
+                        r[2] |= 0x80;
+                        let code = if first { status } else { 200 };
+                        Ok::<_, hyper::Error>(
+                            hyper::Response::builder().status(code).header("content-type", "application/dns-message").body(Full::new(Bytes::from(r))).unwrap(),
+                        )
+                    });
+                    let _ = hyper::server::conn::http2::Builder::new(TokioExecutor::new()).serve_connection(TokioIo::new(t), svc).await;
+                });
+            }
+        });
+        (port, connector)
+    }
+
+    /// A connection whose server answers every query with a server error (or 421, which asks for
+    /// another connection) is not asked again: the query goes to a new connection, and later
+    /// queries do not find the bad one.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_doh_server_error_is_asked_again_on_a_new_connection() {
+        for status in [503u16, 421] {
+            let (port, connector) = doh_server_failing_first(status).await;
+            let mut d = Doh::new(&format!("https://127.0.0.1:{port}/dns-query"), &[]).unwrap();
+            d.connector = connector;
+            let d = Arc::new(d);
+            let r = d.exchange(&dns::build_query(0x7d11, "a.test", dns::TYPE_A)).await;
+            assert!(r.is_ok(), "status {status}: the query failed instead of going to a new connection: {r:?}");
+            assert_eq!(d.dials.load(Ordering::Relaxed), 2, "status {status}");
+            // A later query uses the good connection.
+            d.exchange(&dns::build_query(0x7d12, "b.test", dns::TYPE_A)).await.unwrap();
+            assert_eq!(d.dials.load(Ordering::Relaxed), 2, "status {status}: a later query dialled again");
+        }
+    }
+
+    /// Any other error status is the server's answer to the query: it is not asked again, and
+    /// the connection stays.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_doh_client_error_status_is_not_asked_again() {
+        let (port, connector) = doh_server_failing_first(404).await;
+        let mut d = Doh::new(&format!("https://127.0.0.1:{port}/dns-query"), &[]).unwrap();
+        d.connector = connector;
+        let d = Arc::new(d);
+        let r = d.exchange(&dns::build_query(0x7d21, "a.test", dns::TYPE_A)).await;
+        assert!(r.unwrap_err().to_string().contains("doh status 404"));
+        assert_eq!(d.dials.load(Ordering::Relaxed), 1, "the query was asked again on a new connection");
+        assert!(d.conn.lock().is_some(), "the connection was dropped for an error status");
     }
 }

@@ -45,6 +45,15 @@ class ShareLogicTest {
     }
 
     @Test
+    fun aBackslashEndsTheAuthorityLikeASlash() {
+        // WHATWG reads a backslash as a slash in http(s) addresses: the host is what comes before it.
+        assertEquals("good.example", sharedHost("https://good.example\\path"))
+        assertEquals("good.example", sharedHost("https://good.example\\:@other.example/"))
+        assertEquals("good.example", UserRules.siteHost("https://good.example\\:@other.example/"))
+        assertEquals("good.example", UserRules.siteHost("good.example\\path"))
+    }
+
+    @Test
     fun nothingToChangeSaysOnlyWhatIsTrue() {
         // Without page filtering nothing is decrypted anyway: only "allowed" is said.
         assertEquals("Nothing to change: this site is allowed", nothingToChange(Settings(httpsFiltering = false), pagesAvailable = true))

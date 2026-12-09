@@ -30,6 +30,8 @@ class CoreClient(private val app: Context) {
         }
 
         override fun onBindingDied(name: ComponentName) {
+            // After unbind() (onStop) a late callback must not bind again: the UI would keep the core busy.
+            if (!bound) return
             unbind()
             bind()
         }

@@ -254,7 +254,7 @@ fun HomeScreen(
                                 when (w.fix) {
                                     Fix.HTTPS -> open(Sub.HTTPS)
                                     Fix.DIAGNOSTICS -> open(Sub.DIAGNOSTICS)
-                                    Fix.VPN_SETTINGS -> ctx.startActivity(Intent(android.provider.Settings.ACTION_VPN_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                                    Fix.VPN_SETTINGS -> runCatching { ctx.startActivity(Intent(android.provider.Settings.ACTION_VPN_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) }
                                     Fix.RELEASE -> runCatching { ctx.startActivity(Intent(Intent.ACTION_VIEW, android.net.Uri.parse(RELEASES))) }
                                 }
                             }

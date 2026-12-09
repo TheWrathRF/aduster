@@ -36,7 +36,7 @@ object HttpsConfig {
      * untouched. Custom Tabs run inside the browser's own app, so they are covered.
      * Kept until [forgetBrowsers] (an app installed, removed or changed).
      */
-    fun browsers(ctx: Context): List<Browser> = browsers ?: run {
+    fun browsers(ctx: Context): List<Browser> = browsers {
         val pm = ctx.packageManager
         val view = Intent(Intent.ACTION_VIEW, Uri.parse("https://example.com/")).addCategory(Intent.CATEGORY_BROWSABLE)
         pm.queryIntentActivities(view, PackageManager.ResolveInfoFlags.of(PackageManager.MATCH_ALL.toLong()))
@@ -47,12 +47,31 @@ object HttpsConfig {
             }
             .distinctBy { it.uid }
             .sortedBy { it.name.lowercase() }
-            .also { browsers = it }
+    }
+
+    /**
+     * [browsers] with the package query as [query] (a stand-in in tests). A query that ran across
+     * a [forgetBrowsers] read the list from before that event: its caller gets it, it is not kept.
+     */
+    internal fun browsers(query: () -> List<Browser>): List<Browser> {
+        browsers?.let { return it }
+        val seen = generation.get()
+        val list = query()
+        synchronized(this) {
+            if (generation.get() == seen) browsers = list
+        }
+        return list
     }
 
     fun forgetBrowsers() {
-        browsers = null
+        synchronized(this) {
+            generation.incrementAndGet()
+            browsers = null
+        }
     }
+
+    /** Counts [forgetBrowsers] calls, so a query can tell whether one came while it ran. */
+    private val generation = java.util.concurrent.atomic.AtomicInteger()
 
     /**
      * Hosts that skip the proxy entirely (ProxyInfo exclusion list): bulk media and app-update
@@ -150,7 +169,7 @@ object HttpsConfig {
     fun exclusionHost(line: String): String? {
         var s = line.trim()
         s = s.substringAfter("://", s)
-        s = s.substringBefore('/').substringBefore('?').substringBefore('#')
+        s = app.aduster.filters.UserRules.authorityOf(s)
         s = s.substringAfterLast('@')
         s = when {
             s.startsWith("[") -> s.removePrefix("[").substringBefore(']')

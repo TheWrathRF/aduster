@@ -100,14 +100,43 @@ fn url_only(re: &str) -> bool {
     if re.contains('/') || re.contains('#') {
         return true;
     }
-    // A ':' that is not regex group syntax (`(?:`, `(?i:`) stands for a port or a scheme.
     let b = re.as_bytes();
-    b.iter().enumerate().any(|(i, &c)| {
-        c == b':' && {
-            let open = b[..i].iter().rposition(|&x| x == b'(');
-            !open.is_some_and(|o| b.get(o + 1) == Some(&b'?') && b[o + 2..i].iter().all(|x| x.is_ascii_alphabetic() || *x == b'-'))
+    // How deep inside bracket classes the scan is (`[[:digit:]]` nests): a ':' there is the
+    // class's own.
+    let mut class = 0usize;
+    let mut i = 0;
+    while i < b.len() {
+        match b[i] {
+            b'\\' => {
+                if b.get(i + 1) == Some(&b':') && class == 0 {
+                    return true;
+                }
+                i += 2;
+                continue;
+            }
+            b'[' => {
+                class += 1;
+                // A leading `^` and a `]` right after it are the class's text, not its end.
+                if b.get(i + 1) == Some(&b'^') {
+                    i += 1;
+                }
+                if b.get(i + 1) == Some(&b']') {
+                    i += 1;
+                }
+            }
+            b']' => class = class.saturating_sub(1),
+            // A ':' that is not regex group syntax (`(?:`, `(?i:`) stands for a port or a scheme.
+            b':' if class == 0 => {
+                let open = b[..i].iter().rposition(|&x| x == b'(');
+                if !open.is_some_and(|o| b.get(o + 1) == Some(&b'?') && b[o + 2..i].iter().all(|x| x.is_ascii_alphabetic() || *x == b'-')) {
+                    return true;
+                }
+            }
+            _ => {}
         }
-    })
+        i += 1;
+    }
+    false
 }
 
 fn is_cosmetic(line: &str) -> bool {
@@ -167,22 +196,45 @@ fn normalize_without_badfilter(line: &str) -> String {
 /// written in its canonical form, so `x.com`, `||x.com^` and `||x.com^$b,a` vs `$a,b` all meet
 /// (a textual match would miss them).
 pub fn badfilter_key(line: &str) -> String {
-    let lower = line.trim().to_ascii_lowercase();
-    let (allow, body) = match lower.strip_prefix("@@") {
+    let line = line.trim();
+    let (allow, body) = match line.strip_prefix("@@") {
         Some(rest) => ("@@", rest),
-        None => ("", lower.as_str()),
+        None => ("", line),
     };
     let (pat, mods) = split_modifiers(body);
-    let mut kept: Vec<&str> = mods.map(|m| m.split(',').map(str::trim).filter(|m| !m.is_empty() && *m != "badfilter").collect()).unwrap_or_default();
+    let mut kept: Vec<String> =
+        mods.map(|m| m.split(',').map(|m| m.trim().to_ascii_lowercase()).filter(|m| !m.is_empty() && m != "badfilter").collect()).unwrap_or_default();
     kept.sort_unstable();
     kept.dedup();
-    let pat = match parse_pattern(pat) {
-        Some(Pattern::Suffix(d)) => format!("||{d}^"),
-        Some(Pattern::Exact(d)) => format!("|{d}^|"),
-        Some(Pattern::Subdomains(d)) => format!("*.{d}"),
-        _ => pat.to_string(),
+    let pat = if pat.len() > 2 && pat.starts_with('/') && pat.ends_with('/') {
+        format!("/{}/", lowercase_regex_text(&pat[1..pat.len() - 1]))
+    } else {
+        let lower = pat.to_ascii_lowercase();
+        match parse_pattern(&lower) {
+            Some(Pattern::Suffix(d)) => format!("||{d}^"),
+            Some(Pattern::Exact(d)) => format!("|{d}^|"),
+            Some(Pattern::Subdomains(d)) => format!("*.{d}"),
+            _ => lower,
+        }
     };
+    let allow = allow.to_string();
     if kept.is_empty() { format!("{allow}{pat}") } else { format!("{allow}{pat}${}", kept.join(",")) }
+}
+
+/// A regex in lower case, but for the letter after each backslash: the regex is matched without
+/// regard to case, yet `\D` is not `\d` (nor `\W` `\w`, `\S` `\s`, `\B` `\b`, `\A` `\a`).
+pub(crate) fn lowercase_regex_text(re: &str) -> String {
+    let mut out = String::with_capacity(re.len());
+    let mut chars = re.chars();
+    while let Some(c) = chars.next() {
+        out.push(c.to_ascii_lowercase());
+        if c == '\\'
+            && let Some(escaped) = chars.next()
+        {
+            out.push(escaped);
+        }
+    }
+    out
 }
 
 pub fn is_domain_char(b: u8) -> bool {
@@ -355,5 +407,31 @@ mod tests {
         assert!(matches!(parse_line(r"@@/\.(gif|jpe?g)#x/"), Line::Unsupported(_)));
         // Group syntax is not a port.
         assert!(matches!(parse_line(r"/^(?:www\.)?ads\.(?i:test)$/"), Line::Rule(_)));
+    }
+
+    /// A ':' inside a bracket class (`[[:xdigit:]]`) is the class's own, not a port or a scheme.
+    #[test]
+    fn posix_classes_are_not_ports() {
+        assert!(matches!(parse_line(r"/^a\.[[:xdigit:]]{8}\.test$/"), Line::Rule(_)));
+        assert!(matches!(parse_line(r"/^ad[[:digit:]]+\.example\.com$/"), Line::Rule(_)));
+        assert!(matches!(parse_line(r"/^a[^[:digit:]]+\.test$/"), Line::Rule(_)));
+        // A literal ']' first in a class, a class after an escaped bracket, a ':' after the class.
+        assert!(matches!(parse_line(r"/^a[]x:]\.test$/"), Line::Rule(_)));
+        assert!(matches!(parse_line(r"/^a\[[[:digit:]]\.test$/"), Line::Rule(_)));
+        assert!(matches!(parse_line(r"/^a[[:digit:]]:80$/"), Line::Unsupported(_)));
+        assert!(matches!(parse_line(r"/^a\[b:80$/"), Line::Unsupported(_)));
+        assert!(matches!(parse_line(r"/^a\:80$/"), Line::Unsupported(_)));
+    }
+
+    /// The key of a regex keeps the case of its escapes (`\D` is not `\d`), whatever else is
+    /// written in capitals.
+    #[test]
+    fn a_regex_key_keeps_its_escape_letters() {
+        assert_ne!(badfilter_key(r"/^a\d+\.test$/"), badfilter_key(r"/^a\D+\.test$/"));
+        assert_ne!(badfilter_key(r"/^a\w\.test$/"), badfilter_key(r"/^a\W\.test$/"));
+        assert_eq!(badfilter_key(r"/^A\D+\.TEST$/"), badfilter_key(r"/^a\D+\.test$/$badfilter"));
+        // An escaped backslash is no escape letter's start.
+        assert_eq!(badfilter_key(r"/^a\\D\.test$/"), badfilter_key(r"/^A\\d\.TEST$/"));
+        assert_eq!(badfilter_key("@@||A.com^$IMPORTANT"), badfilter_key("@@||a.com^$important"));
     }
 }

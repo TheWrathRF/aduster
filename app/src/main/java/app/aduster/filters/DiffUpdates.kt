@@ -137,33 +137,129 @@ internal object DiffUpdates {
     /** Adblock Plus's list checksum: MD5 (base64, no padding) of the text without its checksum line, CRs and blank lines. */
     fun abpChecksum(text: String): String = collapsed(CharBuffer.wrap(text)).let { checksumOf(it, CHECKSUM.find(it)) }
 
+    /** How much of a list's collapsed text is searched for its `! Checksum:` line: a header's. */
+    private const val HEAD_CHARS = 64 * 1024
+
     /**
-     * Whether the list's own `! Checksum:` matches its text; null when it has none. The text is
-     * decoded once, straight into its checksum form (no CRs, no blank lines): the checksum line
-     * the pattern finds there is the one it finds with blank lines kept (only `\n` runs differ,
-     * and every part of the pattern that can hold a `\n` takes a run as it takes one).
+     * Whether the list's own `! Checksum:` matches its text; null when it has none in its
+     * head (a list's checksum line is among its first lines; a list without one there is
+     * downloaded in full). The text is decoded in pieces, straight into its checksum form (no
+     * CRs, no blank lines), twice: the first piece finds the checksum line, the second hashes
+     * everything but it. The list is never held as text (UTF-16 doubles it): the checksum line
+     * the pattern finds in the head is the one it finds with blank lines kept (only `\n` runs
+     * differ, and every part of the pattern that can hold a `\n` takes a run as it takes one).
      */
     fun checksumHolds(list: ByteArray): Boolean? {
+        val head = StringBuilder()
+        decodeCollapsed(list) { chars, n ->
+            head.append(chars, 0, n)
+            head.length < HEAD_CHARS
+        }
+        val m = CHECKSUM.find(head) ?: return null
+        val skipFrom = m.range.first
+        val skipTo = m.range.last
+        val sink = Md5Sink()
+        var at = 0
+        decodeCollapsed(list) { chars, n ->
+            var i = 0
+            while (i < n) {
+                val g = at + i
+                i = when {
+                    g < skipFrom -> minOf(n, skipFrom - at).also { sink.feed(chars, i, it - i) }
+                    g <= skipTo -> minOf(n, skipTo + 1 - at).also { sink.cut() }
+                    else -> n.also { sink.feed(chars, i, n - i) }
+                }
+            }
+            at += n
+            true
+        }
+        return sink.finish() == m.groupValues[1].trimEnd('=')
+    }
+
+    /**
+     * Decodes [list] as UTF-8 (bad bytes replaced) and hands [emit] its text in pieces, without
+     * CRs and with every run of `\n` as one; [emit] says whether to go on.
+     */
+    private fun decodeCollapsed(list: ByteArray, emit: (CharArray, Int) -> Boolean) {
         val decoder = Charsets.UTF_8.newDecoder()
             .onMalformedInput(CodingErrorAction.REPLACE).onUnmappableCharacter(CodingErrorAction.REPLACE)
         val chars = CharBuffer.allocate(64 * 1024)
+        val out = CharArray(chars.capacity())
         val input = ByteBuffer.wrap(list)
-        val text = StringBuilder(list.size)
+        var emitted = false
+        var lastNl = false
         // `flip()` on its own line: older Android stubs type it as returning a plain Buffer.
-        fun drain() {
+        fun drain(): Boolean {
             chars.flip()
-            collapseInto(chars, text)
+            var n = 0
+            while (chars.hasRemaining()) {
+                val c = chars.get()
+                if (c == '\r') continue
+                if (c == '\n' && emitted && lastNl) continue
+                out[n++] = c
+                emitted = true
+                lastNl = c == '\n'
+            }
             chars.clear()
+            return n == 0 || emit(out, n)
         }
         while (true) {
             val r = decoder.decode(input, chars, true)
-            drain()
+            if (!drain()) return
             if (r.isUnderflow) break
         }
-        while (decoder.flush(chars).isOverflow) drain()
+        while (decoder.flush(chars).isOverflow) if (!drain()) return
         drain()
-        val m = CHECKSUM.find(text) ?: return null
-        return checksumOf(text, m) == m.groupValues[1].trimEnd('=')
+    }
+
+    /** MD5 over UTF-8 text fed in pieces; [cut] ends a part of the text (a lone surrogate before it is replaced). */
+    private class Md5Sink {
+        private val md5 = MessageDigest.getInstance("MD5")
+        private val encoder = Charsets.UTF_8.newEncoder()
+            .onMalformedInput(CodingErrorAction.REPLACE).onUnmappableCharacter(CodingErrorAction.REPLACE)
+        private val bytes = ByteBuffer.allocate(64 * 1024)
+        // What the encoder left of the last piece (a high surrogate waiting for its pair).
+        private val pending = CharBuffer.allocate(64 * 1024 + 2)
+
+        fun feed(chars: CharArray, from: Int, len: Int) {
+            var at = from
+            val end = from + len
+            while (at < end) {
+                val k = minOf(end - at, pending.remaining())
+                pending.put(chars, at, k)
+                at += k
+                encode(false)
+            }
+        }
+
+        fun cut() {
+            encode(true)
+            encoder.reset()
+        }
+
+        fun finish(): String {
+            cut()
+            return Base64.getEncoder().withoutPadding().encodeToString(md5.digest())
+        }
+
+        private fun encode(last: Boolean) {
+            pending.flip()
+            while (true) {
+                val r = encoder.encode(pending, bytes, last)
+                md5.update(bytes.array(), 0, bytes.position())
+                bytes.clear()
+                if (r.isUnderflow) break
+            }
+            if (last) {
+                while (true) {
+                    val r = encoder.flush(bytes)
+                    md5.update(bytes.array(), 0, bytes.position())
+                    bytes.clear()
+                    if (r.isUnderflow) break
+                }
+            }
+            pending.compact()
+        }
     }
 
     /** [text] without CRs and with every run of `\n` as one. */

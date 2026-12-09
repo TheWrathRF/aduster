@@ -117,12 +117,19 @@ object UserRules {
     }
 
     /**
+     * The authority of an address without its scheme: up to the first `/`, `?` or `#`, and
+     * also a backslash, which an http(s) address reads as a slash (`good.example\@other.example`
+     * is `good.example`).
+     */
+    fun authorityOf(afterScheme: String): String = afterScheme.takeWhile { it != '/' && it != '\\' && it != '?' && it != '#' }
+
+    /**
      * The host a person typed or pasted for the Sites screen (`https://www.site.example/x` →
      * `www.site.example`), or null.
      */
     fun siteHost(input: String): String? {
         var s = input.trim().lowercase()
-        s = s.substringAfter("://", s).substringBefore('/').substringBefore('?').substringBefore('#').substringAfterLast('@').substringBefore(':')
+        s = authorityOf(s.substringAfter("://", s)).substringAfterLast('@').substringBefore(':')
         s = s.removePrefix("*.").trim('.')
         return s.takeIf { it.contains('.') && Regex("""^[a-z0-9_.-]+$""").matches(it) && !it.contains("..") }
     }

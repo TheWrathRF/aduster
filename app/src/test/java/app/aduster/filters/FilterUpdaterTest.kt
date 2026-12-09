@@ -164,7 +164,8 @@ class FilterUpdaterTest {
         val arrived = java.util.concurrent.atomic.AtomicInteger()
         val firstThree = java.util.concurrent.CountDownLatch(3)
         val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
-        server.executor = java.util.concurrent.Executors.newFixedThreadPool(16)
+        val pool = java.util.concurrent.Executors.newFixedThreadPool(16)
+        server.executor = pool
         server.createContext("/") { ex ->
             val n = active.incrementAndGet()
             most.accumulateAndGet(n) { a, b -> maxOf(a, b) }
@@ -218,6 +219,7 @@ class FilterUpdaterTest {
             assertEquals(listOf("l5"), FilterUpdater.checkAll(store, lists, FilterUpdater.Check.MISSING).map { it.list.id })
         } finally {
             server.stop(0)
+            pool.shutdownNow()
             tmp.deleteRecursively()
         }
     }
@@ -552,7 +554,8 @@ class FilterUpdaterTest {
         val fetchesStarted = java.util.concurrent.CountDownLatch(2)
         val allowResponse = java.util.concurrent.CountDownLatch(1)
         val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
-        server.executor = java.util.concurrent.Executors.newFixedThreadPool(4)
+        val pool = java.util.concurrent.Executors.newFixedThreadPool(4)
+        server.executor = pool
         server.createContext("/w.txt") { ex ->
             fetchesStarted.countDown()
             allowResponse.await(10, java.util.concurrent.TimeUnit.SECONDS)
@@ -630,6 +633,7 @@ class FilterUpdaterTest {
         } finally {
             allowResponse.countDown()
             server.stop(0)
+            pool.shutdownNow()
             tmp.deleteRecursively()
         }
     }
@@ -800,7 +804,8 @@ class FilterUpdaterTest {
     fun dnsRulesApplyWhilePageListsStillDownload() {
         val webGate = java.util.concurrent.CountDownLatch(1)
         val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
-        server.executor = java.util.concurrent.Executors.newFixedThreadPool(4)
+        val pool = java.util.concurrent.Executors.newFixedThreadPool(4)
+        server.executor = pool
         server.createContext("/") { ex ->
             try {
                 val page = ex.requestURI.path == "/w.txt"
@@ -852,6 +857,7 @@ class FilterUpdaterTest {
         } finally {
             webGate.countDown()
             server.stop(0)
+            pool.shutdownNow()
             tmp.deleteRecursively()
         }
     }
@@ -865,7 +871,8 @@ class FilterUpdaterTest {
         val webGate = java.util.concurrent.CountDownLatch(1)
         val allChecked = java.util.concurrent.CountDownLatch(1)
         val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
-        server.executor = java.util.concurrent.Executors.newFixedThreadPool(4)
+        val pool = java.util.concurrent.Executors.newFixedThreadPool(4)
+        server.executor = pool
         server.createContext("/") { ex ->
             try {
                 val page = ex.requestURI.path == "/w.txt"
@@ -909,6 +916,7 @@ class FilterUpdaterTest {
         } finally {
             webGate.countDown()
             server.stop(0)
+            pool.shutdownNow()
             tmp.deleteRecursively()
         }
     }

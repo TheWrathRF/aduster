@@ -161,6 +161,11 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     val browserUids: StateFlow<Set<Int>> = _browserUids
 
     init {
+        // The kept copy of the settings belongs to the session that imported them ("Undo import"
+        // forgets it with the process): one left by an earlier process is removed once.
+        if (staleCopyChecked.compareAndSet(false, true)) {
+            Saves.launch { SettingsBackup.discardPrevious(ctx.filesDir); true }
+        }
         viewModelScope.launch {
             val s = store.data.first()
             withContext(Dispatchers.IO) {
@@ -285,12 +290,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     fun caSavedName(): String? = CaManager.lastSavedName(ctx)
 
     /** Private DNS set to a strict hostname: works even while protection is off. */
-    fun privateDnsStrict(): Boolean = runCatching {
-        android.provider.Settings.Global.getString(ctx.contentResolver, "private_dns_mode") == "hostname" ||
-            ctx.getSystemService(android.net.ConnectivityManager::class.java)?.let { cm ->
-                cm.getLinkProperties(cm.activeNetwork)?.privateDnsServerName != null
-            } == true
-    }.getOrDefault(false)
+    fun privateDnsStrict(): Boolean = app.aduster.vpn.systemPrivateDnsStrict(ctx)
 
     /** Refreshes installed browsers (for example after returning from installing one). */
     fun refreshBrowsers() {
@@ -440,8 +440,9 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 val fresh = ArrayList<LogItem>()
                 while (true) {
                     val raw = client.call("[]") { it.logAfter(logSeq, LOG_PAGE) }
-                    val page = LogItem.parseAll(raw).filter { it.seq > logSeq }
-                    val top = maxOf(LogItem.maxSeq(raw), page.lastOrNull()?.seq ?: 0L)
+                    val batch = LogItem.parseBatch(raw)
+                    val page = batch.items.filter { it.seq > logSeq }
+                    val top = maxOf(batch.top, page.lastOrNull()?.seq ?: 0L)
                     if (top <= logSeq) break
                     fresh += page
                     logSeq = top
@@ -596,9 +597,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    private val _undoImport = MutableStateFlow(false)
     /** An import was applied in this app session and can be undone (the previous settings are kept). */
-    val undoImport: StateFlow<Boolean> = _undoImport
+    val undoImport: StateFlow<Boolean> = undoable
 
     /**
      * Applies a confirmed import: both filter engines are rebuilt from what is on disk (the
@@ -607,9 +607,9 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
      */
     /** Runs in [Saves]: leaving Settings right after the tap must not cut the import half-way. */
     suspend fun applyImport(imported: Settings): Boolean = Saves.launch {
-        val before = storedSettings()
-        runCatching { java.io.File(ctx.filesDir, SettingsBackup.BEFORE_IMPORT).writeText(SettingsBackup.encode(before)) }
-        replaceSettings(imported).also { if (it) _undoImport.value = true }
+        val kept = SettingsBackup.applyKeepingCopy(ctx.filesDir, storedSettings()) { replaceSettings(imported) }
+        if (kept != null) undoable.value = kept
+        kept != null
     }.await()
 
     suspend fun undoImport(): Boolean = Saves.launch {
@@ -617,7 +617,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         val prev = runCatching { SettingsBackup.restore(f.readText()) }.getOrNull() ?: return@launch false
         if (!replaceSettings(prev)) return@launch false
         f.delete()
-        _undoImport.value = false
+        undoable.value = false
         true
     }.await()
 
@@ -634,6 +634,10 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     companion object {
+        /** Whether an import of this process can be undone: shared, as every window's view model shows it. */
+        private val undoable = MutableStateFlow(false)
+        private val staleCopyChecked = java.util.concurrent.atomic.AtomicBoolean(false)
+
         /** What a screen says when a change could not be written. */
         const val NOT_SAVED = "Could not save: storage is full"
     }

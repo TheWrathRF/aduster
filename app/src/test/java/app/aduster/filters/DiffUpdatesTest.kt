@@ -196,8 +196,31 @@ class DiffUpdatesTest {
         assertEquals(false, holds) // the patch replaced line 3, so the old checksum no longer holds
         val lines = text.split("\n")
         assertArrayEquals((lines.take(2) + "||added.example^" + lines.drop(3)).joinToString("\n").toByteArray(), next)
-        // The result (1x) and one UTF-16 copy of its text for the checksum pattern (2x; the JVM
-        // first tries a Latin-1 builder, +1x): 226 MB (32x) when every line and step was copied.
-        assertTrue("allocated $allocated bytes for a ${old.size}-byte list", allocated < 5L * old.size)
+        // The result (1x) and a few buffers: the checksum reads the list in pieces, never as one
+        // UTF-16 copy of its text (2x or more); 226 MB (32x) when every line and step was copied.
+        assertTrue("allocated $allocated bytes for a ${old.size}-byte list", allocated < 3L * old.size / 2)
+    }
+
+    /**
+     * A list read in pieces is the same list: a checksum over a text much longer than one piece,
+     * with characters outside the basic plane (two UTF-16 units) and line ends falling on a
+     * piece's end, comes out as the whole-text reference has it. Its checksum line is read from
+     * the head; one after the first 64 K characters is none (the full list is downloaded).
+     */
+    @Test
+    fun aLongListIsCheckedInPiecesWithTheSameResult() {
+        val rnd = Random(11)
+        val pieces = listOf("||ads.test^\r\n", "\n", "\r\n\r\n", "абв.рф\n", "😀\n", "x😀y", "z", "! c\n")
+        repeat(6) { round ->
+            val body = StringBuilder()
+            while (body.length < 150_000 + round * 7) body.append(pieces[rnd.nextInt(pieces.size)])
+            val t = "[Adblock Plus 2.0]\r\n! Checksum: SUM\r\n! Title: T\r\n$body"
+            val sum = referenceChecksum(t.replaceFirst("SUM", "x"))
+            for (text in listOf(t, t.replaceFirst("SUM", sum), t.replaceFirst("SUM", "$sum==").replace("\n! Title", "\r\n\r\n! Title"))) {
+                assertEquals("round $round", referenceHolds(text.toByteArray()), DiffUpdates.checksumHolds(text.toByteArray()))
+            }
+        }
+        val late = "||a.test^\n".repeat(20_000) + "! Checksum: AAAA\n"
+        assertNull("a checksum line far from the head", DiffUpdates.checksumHolds(late.toByteArray()))
     }
 }

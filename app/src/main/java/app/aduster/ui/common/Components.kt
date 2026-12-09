@@ -63,6 +63,7 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -491,10 +492,10 @@ fun PillButton(
                 onLongClick = onLongClick?.let { f -> { Haptics.longPress(view); f() } },
             )
             .heightIn(min = height)
-            .padding(horizontal = 24.dp),
+            .padding(horizontal = 24.dp, vertical = 10.dp),
         contentAlignment = Alignment.Center,
     ) {
-        Text(text, style = Type.bodyStrong, color = ink)
+        Text(text, style = Type.bodyStrong, color = ink, textAlign = TextAlign.Center)
     }
 }
 

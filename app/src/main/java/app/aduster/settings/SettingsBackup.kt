@@ -32,6 +32,44 @@ object SettingsBackup {
     /** The settings as they were before the last import, for "Undo import" (files dir). */
     const val BEFORE_IMPORT = "settings.before-import.json"
 
+    private const val NEW_COPY = "$BEFORE_IMPORT.new"
+
+    /** Removes the kept copy in [dir] (the files dir), if there is one, and one left half-written. */
+    fun discardPrevious(dir: java.io.File) {
+        runCatching { java.io.File(dir, BEFORE_IMPORT).delete() }
+        runCatching { java.io.File(dir, NEW_COPY).delete() }
+    }
+
+    /**
+     * Applies an import through [apply] and keeps [before] for "Undo import". Null: not applied
+     * (the copy of an earlier import stays, and still undoes it). True: applied, and the copy is
+     * kept. False: applied, but no copy could be kept (the old one is gone: it would undo the
+     * wrong import). The copy is written beside the kept one and swapped in only once applied.
+     */
+    suspend fun applyKeepingCopy(dir: java.io.File, before: Settings, apply: suspend () -> Boolean): Boolean? {
+        val kept = java.io.File(dir, BEFORE_IMPORT)
+        val next = java.io.File(dir, NEW_COPY)
+        val written = runCatching { next.writeText(encode(before)) }.isSuccess
+        val applied = try {
+            apply()
+        } catch (e: Throwable) {
+            next.delete()
+            throw e
+        }
+        if (!applied) {
+            next.delete()
+            return null
+        }
+        val swapped = written && runCatching {
+            java.nio.file.Files.move(next.toPath(), kept.toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING, java.nio.file.StandardCopyOption.ATOMIC_MOVE)
+        }.isSuccess
+        if (!swapped) {
+            next.delete()
+            kept.delete()
+        }
+        return swapped
+    }
+
     /** An import that was read but not applied: what it holds, and in words what changes. */
     data class Preview(val settings: Settings, val summary: List<String>)
 

@@ -37,7 +37,7 @@ data class Palette(
     val surface: Color,
     /** The selected nav pill, tonal buttons, icon circles. */
     val surfaceHigh: Color,
-    /** The tinted header card on Home and Filters. */
+    /** The tinted status card on Home. */
     val tone: Color,
     val line: Color,
     val text: Color,
@@ -93,7 +93,6 @@ object Type {
     val domain = TextStyle(fontSize = 15.sp, fontFamily = GoogleSans, fontWeight = FontWeight.Medium, lineHeight = 20.sp, fontFeatureSettings = tnum)
     /** A time of day, as in the Log's rows. */
     val time = TextStyle(fontSize = 12.sp, fontFamily = GoogleSansCode, lineHeight = 18.sp)
-    val numberLabel = TextStyle(fontSize = 11.sp, fontFamily = GoogleSansCode, fontWeight = FontWeight.Medium, letterSpacing = 0.6.sp)
 }
 
 /** Material's own text (dialog buttons, toasts aside) in Google Sans too. */
