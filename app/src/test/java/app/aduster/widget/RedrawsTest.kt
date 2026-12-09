@@ -22,8 +22,13 @@ class RedrawsTest {
         val draws = AtomicInteger()
         val threads = Collections.synchronizedSet(HashSet<String>())
         val finished = AtomicInteger()
+        val allFinished = CountDownLatch(101)
+        val finish = {
+            finished.incrementAndGet()
+            allFinished.countDown()
+        }
         val first = CountDownLatch(1)
-        redraws.request({ finished.incrementAndGet() }) {
+        redraws.request(finish) {
             threads += Thread.currentThread().name
             draws.incrementAndGet()
             drawing.countDown()
@@ -32,16 +37,15 @@ class RedrawsTest {
         }
         assertTrue(drawing.await(5, TimeUnit.SECONDS))
         repeat(100) {
-            redraws.request({ finished.incrementAndGet() }) {
+            redraws.request(finish) {
                 threads += Thread.currentThread().name
                 draws.incrementAndGet()
             }
         }
         release.countDown()
         assertTrue(first.await(5, TimeUnit.SECONDS))
-        val deadline = System.currentTimeMillis() + 5_000
-        while (finished.get() < 101 && System.currentTimeMillis() < deadline) Thread.sleep(10)
-        Thread.sleep(50)
+        // Each draw runs before its own finish, so once all 101 finished every draw is counted.
+        assertTrue("every update's finish ran", allFinished.await(5, TimeUnit.SECONDS))
         assertEquals("every update's finish ran", 101, finished.get())
         assertEquals("the one being drawn and one waiting", 2, draws.get())
         assertEquals(1, threads.size)

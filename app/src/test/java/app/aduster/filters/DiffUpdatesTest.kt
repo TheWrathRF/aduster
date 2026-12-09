@@ -24,6 +24,57 @@ class DiffUpdatesTest {
         assertNull(DiffUpdates.dueAt("name-s-10-0.patch"))
     }
 
+    /** One patch per validity period since the first came due; none before; no count for a name that is not a patch's. */
+    @Test
+    fun theNumberOfPatchesOutCountsWholePeriods() {
+        val p = "../patches/20/20-s-1000-3600.patch"
+        val due = (1000L + 3600) * 1000
+        assertEquals(0L, DiffUpdates.dueCount(p, due - 1))
+        assertEquals(1L, DiffUpdates.dueCount(p, due))
+        assertEquals(1L, DiffUpdates.dueCount(p, due + 3_599_999))
+        assertEquals(2L, DiffUpdates.dueCount(p, due + 3_600_000))
+        assertEquals(9L, DiffUpdates.dueCount(p, due + 8 * 3_600_000L))
+        // Minutes, and hours when the name has no unit.
+        assertEquals(3L, DiffUpdates.dueCount("x-m-10-5.patch", (10L + 5) * 60_000 + 2 * 5 * 60_000))
+        assertEquals(2L, DiffUpdates.dueCount("x-10-2.patch", (10L + 2) * 3_600_000 + 2 * 3_600_000))
+        assertNull(DiffUpdates.dueCount("../patches/20.txt", due))
+        assertNull(DiffUpdates.dueCount("x-s-10-0.patch", due))
+    }
+
+    /** A checked patch's first line gives the SHA-1 its result must have and is not part of the patch; any other patch is kept whole. */
+    @Test
+    fun aCheckedPatchHeaderIsSplitOff() {
+        val sha = "a9993e364706816aba3e25717850c26c9cd0d89d"
+        val rcs = "d2 1\na3 1\n||x.example^\n".toByteArray()
+        fun check(head: String, wantSha: String?, wantRest: ByteArray) {
+            val (s, rest) = DiffUpdates.split(head.toByteArray() + rcs)
+            assertEquals(head, wantSha, s)
+            assertArrayEquals(head, wantRest, rest)
+        }
+        check("diff name:list checksum:$sha lines:3\n", sha, rcs)
+        check("diff name:list checksum:${sha.uppercase()} lines:3\r\n", sha, rcs)
+        check("diff checksum:$sha\n", sha, rcs)
+        // A header without a checksum (or a malformed one) is still the header: dropped, nothing to check against.
+        check("diff name:list lines:3\n", null, rcs)
+        check("diff name:list checksum:${sha.dropLast(1)} lines:3\n", null, rcs)
+        check("diff name:list xchecksum:$sha\n", null, rcs)
+        // A plain RCS patch: as it is.
+        val (none, whole) = DiffUpdates.split(rcs)
+        assertNull(none)
+        assertArrayEquals(rcs, whole)
+        // A header alone.
+        val (only, empty) = DiffUpdates.split("diff checksum:$sha".toByteArray())
+        assertEquals(sha, only)
+        assertEquals(0, empty.size)
+    }
+
+    /** SHA-1 in lowercase hex, as patch headers write it (FIPS 180-1's "abc"). */
+    @Test
+    fun sha1IsLowercaseHex() {
+        assertEquals("a9993e364706816aba3e25717850c26c9cd0d89d", DiffUpdates.sha1("abc".toByteArray()))
+        assertEquals("da39a3ee5e6b4b0d3255bfef95601890afd80709", DiffUpdates.sha1(ByteArray(0)))
+    }
+
     @Test
     fun aPatchIsFetchedBesideTheList() {
         assertEquals(

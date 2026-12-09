@@ -94,6 +94,61 @@ class CaManagerTest {
         assertTrue("a pair that does not match", CaManager.needsNew(certExists = true, ca = cut))
     }
 
+    /**
+     * A certificate and its own key are a pair, with or without the armour lines and with either
+     * line ending; the same certificate with another key is not. Both are built here at run time.
+     */
+    @Test
+    fun aCertificateMatchesOnlyItsOwnKey() {
+        val gen = java.security.KeyPairGenerator.getInstance("EC").apply { initialize(java.security.spec.ECGenParameterSpec("secp256r1")) }
+        val own = gen.generateKeyPair()
+        val other = gen.generateKeyPair()
+        val cert = selfSigned(own)
+        for (eol in listOf("\n", "\r\n")) {
+            for (label in listOf(null, "CERTIFICATE")) {
+                val certText = armoured(cert, label, eol)
+                val keyText = armoured(own.private.encoded, label?.let { "PRIVATE KEY" }, eol)
+                assertTrue("own key, eol ${eol.length}, label $label", CaManager.keyMatches(CaManager.Ca(certText, keyText)))
+                assertFalse("own key", CaManager.needsNew(certExists = true, ca = CaManager.Ca(certText, keyText)))
+            }
+            val mismatched = CaManager.Ca(armoured(cert, null, eol), armoured(other.private.encoded, null, eol))
+            assertFalse("another valid key", CaManager.keyMatches(mismatched))
+            assertTrue("another valid key", CaManager.needsNew(certExists = true, ca = mismatched))
+        }
+    }
+
+    /** [der] as Base64 in 64-character lines, between armour lines named [label] when there is one. */
+    private fun armoured(der: ByteArray, label: String?, eol: String): String {
+        val body = java.util.Base64.getEncoder().encodeToString(der).chunked(64)
+        val dashes = "-".repeat(5)
+        val lines = if (label == null) body else listOf("${dashes}BEGIN $label$dashes") + body + "${dashes}END $label$dashes"
+        return lines.joinToString(eol, postfix = eol)
+    }
+
+    /** A minimal self-signed X.509 v3 certificate for [pair], signed with ECDSA and SHA-256. */
+    private fun selfSigned(pair: java.security.KeyPair): ByteArray {
+        val ecdsaSha256 = der(0x30, der(0x06, byteArrayOf(0x2A, 0x86.toByte(), 0x48, 0xCE.toByte(), 0x3D, 0x04, 0x03, 0x02)))
+        val name = der(0x30, der(0x31, der(0x30, der(0x06, byteArrayOf(0x55, 0x04, 0x03)) + der(0x0C, "test".encodeToByteArray()))))
+        val validity = der(0x30, der(0x17, "250101000000Z".encodeToByteArray()) + der(0x17, "350101000000Z".encodeToByteArray()))
+        val tbs = der(
+            0x30,
+            der(0xA0, der(0x02, byteArrayOf(2))) + der(0x02, byteArrayOf(1)) + ecdsaSha256 + name + validity + name + pair.public.encoded,
+        )
+        val sig = java.security.Signature.getInstance("SHA256withECDSA").run { initSign(pair.private); update(tbs); sign() }
+        return der(0x30, tbs + ecdsaSha256 + der(0x03, byteArrayOf(0) + sig))
+    }
+
+    /** One DER element: [tag], its length, [body]. */
+    private fun der(tag: Int, body: ByteArray): ByteArray {
+        val n = body.size
+        val len = when {
+            n < 0x80 -> byteArrayOf(n.toByte())
+            n < 0x100 -> byteArrayOf(0x81.toByte(), n.toByte())
+            else -> byteArrayOf(0x82.toByte(), (n shr 8).toByte(), n.toByte())
+        }
+        return byteArrayOf(tag.toByte()) + len + body
+    }
+
     /** A file is replaced whole or not at all: a kill mid-write leaves the old one. */
     @Test
     fun filesAreReplacedWhole() {

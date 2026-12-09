@@ -425,7 +425,11 @@ class UiLogicTest {
             }
         }
         t2.start()
-        Thread.sleep(50)
+        // Thread 2 must be stopped at the lock while thread 1 draws: a redraw that does not wait
+        // for it finishes (TERMINATED) instead, and its "Off" would land first.
+        val deadline = System.nanoTime() + 5_000_000_000L
+        while (t2.state != Thread.State.BLOCKED && t2.state != Thread.State.TERMINATED && System.nanoTime() < deadline) Thread.yield()
+        assertEquals("the second redraw waits for the first", Thread.State.BLOCKED, t2.state)
         release.countDown()
         t1.join(5_000)
         t2.join(5_000)

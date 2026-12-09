@@ -48,6 +48,30 @@ class UserRulesTest {
         assertEquals("##.ad\n||x.test/ads/\n||x.test^\$script\n/banner\\d+/\n|https://x.test/ad.js\n@@||x.test/ok/", UserRules.webLines(lines.joinToString("\n"), a))
     }
 
+    /**
+     * The four DNS reasons that make a line wrong for the page filter too, each on a line the
+     * page filter would otherwise take (a path, a regex Java compiles): shown as an error, never
+     * sent to pages. The matcher's own test keeps these words.
+     */
+    @Test
+    fun theFourReasonsWrongForBothLayersAreErrors() {
+        val reasons = linkedMapOf(
+            "||x.test/caf\u00e9/" to "non-ASCII rule",
+            "/(?<=a)b/" to "invalid regular expression",
+            "/(?:a{1000}){1000}/" to "regular expression too large",
+            "||x.test/ads/\$badfilter" to "\$badfilter only works inside lists: use @@||host^ to allow a host",
+        )
+        val lines = reasons.keys.toList()
+        val a = UserRules.analyze(lines.joinToString("\n"), matcher(reasons))
+        for ((i, l) in lines.withIndex()) assertEquals(l, Layer.INVALID, a.layers[i + 1])
+        assertEquals(lines.map { lines.indexOf(it) + 1 to reasons.getValue(it) }, a.errors)
+        assertEquals("", UserRules.webLines(lines.joinToString("\n"), a))
+        // The same lines with a reason the page filter can take are page rules.
+        val other = lines.associateWith { "pattern is not hostname-level" }
+        val b = UserRules.analyze(lines.joinToString("\n"), matcher(other))
+        for ((i, l) in lines.withIndex()) assertEquals(l, Layer.CHROME, b.layers[i + 1])
+    }
+
     /** Option values may hold spaces (`$csp=script-src 'self'`): such a rule is a page rule, not an error. */
     @Test
     fun optionValuesMayHoldSpaces() {

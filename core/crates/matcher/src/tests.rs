@@ -590,3 +590,16 @@ fn long_literals_keep_prefilter_memory_bounded() {
     assert!(fm.check(&format!("m05x.{}.test", medium_lits[5])).blocked());
     assert!(!fm.check(&format!("m05x.{}.other", medium_lits[5])).blocked());
 }
+
+/// The app reads four of these reasons word for word (a line neither the DNS matcher nor the
+/// page filter can use is shown as an error, not handed to the page filter): rewording one here
+/// must change the app's `UserRules` too.
+#[test]
+fn reasons_the_app_reads_keep_their_words() {
+    assert_eq!(validate("||x.test/caf\u{e9}/"), vec![(1, "non-ASCII rule")]);
+    assert_eq!(validate("/(?<=a)b/"), vec![(1, "invalid regular expression")]);
+    assert_eq!(validate("/(?:a{1000}){1000}/"), vec![(1, "regular expression too large")]);
+    let bad = validate("||x.test^$badfilter");
+    assert_eq!(bad.len(), 1);
+    assert!(bad[0].1.starts_with("$badfilter"), "{:?}", bad);
+}

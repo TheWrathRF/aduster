@@ -2,6 +2,7 @@ package app.aduster.filters
 
 import com.sun.net.httpserver.HttpServer
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.File
 import java.net.InetSocketAddress
@@ -169,6 +170,160 @@ class DiffUpdateFlowTest {
         assertEquals(c.latest, c.text)
         assertEquals(1, c.patchHits)
         assertEquals(1, c.listHits)
+    }
+
+    /** Up to 8 patches out: all applied, no full download. One more: the full list at once. */
+    @Test
+    fun eightPatchesApplyAndNineTakeTheFullList() {
+        val eight = chain(behind = 8)
+        assertEquals(eight.latest, eight.text)
+        assertEquals(8, eight.patchHits)
+        assertEquals(0, eight.listHits)
+        val nine = chain(behind = 9)
+        assertEquals(nine.latest, nine.text)
+        assertEquals(1, nine.patchHits)
+        assertEquals(1, nine.listHits)
+    }
+
+    /** What the second check did: the list as stored, and how often the list and the patch were asked for. */
+    private data class OnePatch(val text: String, val listHits: Int, val patchHits: Int)
+
+    private val due = "../patches/p1-s-${1_800_000_000L - 30}-60.patch"
+    private val notDue = "../patches/p2-s-99999999999-1.patch"
+
+    /** A list's text: its header (a checksum when [sum]) naming [diffPath], then [rules]. */
+    private fun listText(diffPath: String, rules: List<String>, sum: Boolean = true): String {
+        val head = "[Adblock Plus 2.0]\r\n" + (if (sum) "! Checksum: SUM\r\n" else "") + "! Diff-Path: $diffPath\r\n! Title: T\r\n"
+        val t = head + rules.joinToString("") { "$it\r\n" }
+        return if (sum) withSum(t) else t
+    }
+
+    /**
+     * [first] downloaded in full, then checked again once its patch is due, when the server
+     * answers the patch with [patchCode] and [patch], and the list itself with [full].
+     */
+    private fun onePatch(first: String, patch: ByteArray, full: String, patchCode: Int = 200): OnePatch {
+        val bodies = ConcurrentHashMap<String, ByteArray>()
+        val hits = ConcurrentHashMap<String, AtomicInteger>()
+        bodies["/f/list.txt"] = first.toByteArray()
+        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        server.createContext("/") { ex ->
+            val path = ex.requestURI.path
+            hits.getOrPut(path) { AtomicInteger() }.incrementAndGet()
+            val b = bodies[path]
+            val code = if (path.startsWith("/patches/")) patchCode else 200
+            if (b == null) ex.sendResponseHeaders(404, -1) else if (code != 200) ex.sendResponseHeaders(code, -1) else {
+                ex.sendResponseHeaders(200, if (b.isEmpty()) -1 else b.size.toLong())
+                ex.responseBody.use { it.write(b) }
+            }
+            ex.close()
+        }
+        server.start()
+        val tmp = Files.createTempDirectory("aduster-diff").toFile()
+        try {
+            val store = FilterStore(tmp)
+            val l = FilterList("l", "L", "http://127.0.0.1:${server.address.port}/f/list.txt", true, Group.WEB, true, "")
+            val now = 1_800_000_000_000L
+            FilterUpdater.checkAll(store, listOf(l), FilterUpdater.Check.ALL, now)
+            assertEquals(first, File(store.raw("l").path).readText())
+            bodies["/patches/p1-s-${1_800_000_000L - 30}-60.patch"] = patch
+            bodies["/f/list.txt"] = full.toByteArray()
+            hits.clear()
+            FilterUpdater.checkAll(store, listOf(l), FilterUpdater.Check.ALL, now + 60_000)
+            fun hit(p: String) = hits[p]?.get() ?: 0
+            return OnePatch(File(store.raw("l").path).readText(), hit("/f/list.txt"), hit("/patches/p1-s-${1_800_000_000L - 30}-60.patch"))
+        } finally {
+            server.stop(0)
+            tmp.deleteRecursively()
+        }
+    }
+
+    /** `diff` header with the SHA-1 of [result], then [rcs]. */
+    private fun checked(result: String, rcs: String) = "diff name:l checksum:${DiffUpdates.sha1(result.toByteArray())} lines:9\n$rcs".toByteArray()
+
+    /**
+     * A checked patch (its own SHA-1 in a `diff` header) applies when its result has that SHA-1,
+     * even for a list without a checksum of its own; with any other SHA-1 the full list instead.
+     */
+    @Test
+    fun aCheckedPatchAppliesOnlyWithItsOwnSha1() {
+        val v1 = listText(due, listOf("||a.example^", "||b.example^"), sum = false)
+        val v2 = listText(notDue, listOf("||a.example^", "||c.example^"), sum = false)
+        // Lines: 1 header, 2 Diff-Path, 3 title, 4-5 rules.
+        val rcs = "d2 1\na2 1\n! Diff-Path: $notDue\r\nd5 1\na5 1\n||c.example^\r\n"
+        val full = listText(notDue, listOf("||full.example^"), sum = false)
+        val good = onePatch(v1, checked(v2, rcs), full)
+        assertEquals(v2, good.text)
+        assertEquals(0, good.listHits)
+        assertEquals(1, good.patchHits)
+        val bad = onePatch(v1, checked("something else", rcs), full)
+        assertEquals(full, bad.text)
+        assertEquals(1, bad.listHits)
+    }
+
+    /** A patch not out yet (404, 204) keeps the copy without a download; a server error takes the full list. */
+    @Test
+    fun aMissingPatchKeepsTheCopyAndAServerErrorTakesTheFullList() {
+        val v1 = listText(due, listOf("||a.example^"))
+        val full = listText(notDue, listOf("||full.example^"))
+        for (code in listOf(404, 204)) {
+            val r = onePatch(v1, "unused".toByteArray(), full, patchCode = code)
+            assertEquals("HTTP $code", v1, r.text)
+            assertEquals("HTTP $code", 0, r.listHits)
+            assertEquals("HTTP $code", 1, r.patchHits)
+        }
+        val r = onePatch(v1, "unused".toByteArray(), full, patchCode = 500)
+        assertEquals(full, r.text)
+        assertEquals(1, r.listHits)
+    }
+
+    /** A patch over 4 MiB is not a patch: the full list instead. */
+    @Test
+    fun anOversizedPatchTakesTheFullList() {
+        val v1 = listText(due, listOf("||a.example^"), sum = false)
+        val full = listText(notDue, listOf("||full.example^"), sum = false)
+        // A valid patch that adds [n] comment lines of 104 bytes after the rule (line 4).
+        fun padded(n: Int): Pair<String, ByteArray> {
+            val pad = (0 until n).map { "! " + "x".repeat(100) }
+            val result = listText(notDue, listOf("||a.example^") + pad, sum = false)
+            val rcs = "d2 1\na2 1\n! Diff-Path: $notDue\r\na4 $n\n" + pad.joinToString("") { "$it\r\n" }
+            return result to checked(result, rcs)
+        }
+        val (under, underPatch) = padded(30_000)
+        assertTrue("under 4 MiB", underPatch.size < 4 * 1024 * 1024)
+        assertEquals("a valid patch under the cap applies", under, onePatch(v1, underPatch, full).text)
+        val (_, overPatch) = padded(41_000)
+        assertTrue("over 4 MiB", overPatch.size > 4 * 1024 * 1024)
+        val r = onePatch(v1, overPatch, full)
+        assertEquals(full, r.text)
+        assertEquals(1, r.listHits)
+    }
+
+    /**
+     * A patch whose result halves a list of more than 1,000 rules, or is not a filter list at
+     * all (a web page), is not stored: the full list instead. A small cut applies.
+     */
+    @Test
+    fun aPatchThatEmptiesTheListOrIsAPageTakesTheFullList() {
+        val rules = (0 until 1200).map { "||r$it.example^" }
+        val v1 = listText(due, rules, sum = false)
+        // As large as the list: the full download's own shrink guard would keep the copy otherwise.
+        val full = listText(notDue, (0 until 1200).map { "||f$it.example^" }, sum = false)
+        // Header lines 1-3 (no checksum line), rules from line 4.
+        val head = "d2 1\na2 1\n! Diff-Path: $notDue\r\n"
+        val cut100 = listText(notDue, rules.drop(100), sum = false)
+        val small = onePatch(v1, checked(cut100, head + "d4 100\n"), full)
+        assertEquals(cut100, small.text)
+        assertEquals(0, small.listHits)
+        val cut700 = listText(notDue, rules.drop(700), sum = false)
+        val shrunk = onePatch(v1, checked(cut700, head + "d4 700\n"), full)
+        assertEquals(full, shrunk.text)
+        assertEquals(1, shrunk.listHits)
+        val page = "<!doctype html>\r\n"
+        val small1 = listText(due, listOf("||a.example^"), sum = false)
+        val html = onePatch(small1, checked(page, "a0 1\n$page" + "d1 4\n"), full)
+        assertEquals(full, html.text)
+        assertEquals(1, html.listHits)
     }
 
     /** A quiet list checked a day later: its first patch says nothing new, and nothing is downloaded. */

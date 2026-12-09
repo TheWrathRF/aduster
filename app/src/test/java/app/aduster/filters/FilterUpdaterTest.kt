@@ -152,19 +152,28 @@ class FilterUpdaterTest {
     /**
      * Lists are checked several at a time, at most 3 per host; a list that answers 304 is not
      * read again (its rule count and includes come from what its download stored), nor are its
-     * parts. 12 lists at 300 ms each: 3.6 s one at a time, ~1.2 s three at a time.
+     * parts. In the second check the first three requests to reach the server wait for each
+     * other (one at a time never gets three there) and are then held a moment, in which a fourth
+     * would arrive if more than three ran at once.
      */
     @Test
     fun listsAreCheckedInParallelAndA304ReadsNothing() {
         val active = java.util.concurrent.atomic.AtomicInteger()
         val most = java.util.concurrent.atomic.AtomicInteger()
+        val gated = java.util.concurrent.atomic.AtomicBoolean(false)
+        val arrived = java.util.concurrent.atomic.AtomicInteger()
+        val firstThree = java.util.concurrent.CountDownLatch(3)
         val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
         server.executor = java.util.concurrent.Executors.newFixedThreadPool(16)
         server.createContext("/") { ex ->
             val n = active.incrementAndGet()
             most.accumulateAndGet(n) { a, b -> maxOf(a, b) }
             try {
-                Thread.sleep(300)
+                if (gated.get() && arrived.incrementAndGet() <= 3) {
+                    firstThree.countDown()
+                    firstThree.await(5, java.util.concurrent.TimeUnit.SECONDS)
+                    Thread.sleep(200)
+                }
                 // Counted as done before the answer leaves: the client may start its next request
                 // as soon as it has the answer, before this thread would reach a later decrement
                 // (a slow CI runner failed this check that way).
@@ -196,14 +205,12 @@ class FilterUpdaterTest {
             assertEquals(50, store.readMeta().lists["l1"]?.scan?.lines)
             assertEquals(true, java.io.File(store.includes("l0"), "part.txt").exists())
             most.set(0)
-            val t = System.nanoTime()
+            gated.set(true)
             val second = FilterUpdater.checkAll(store, lists, FilterUpdater.Check.ALL)
-            val ms = (System.nanoTime() - t) / 1_000_000
             // Nothing read from disk: no list needed its stored file scanned.
             assertEquals(12, second.count { it.fetch == FilterUpdater.Fetch.NotModified(null) })
             assertEquals(false, second.single { it.list.id == "l0" }.inc?.changed)
-            assertEquals(true, most.get() in 2..3)
-            assertEquals("12 checks of 300 ms took $ms ms", true, ms < 3_000)
+            assertEquals("three at once, never more", 3, most.get())
             // Checked an hour ago or less: an ordinary update leaves them; a list switched on
             // fetches only what is missing.
             assertEquals(0, FilterUpdater.checkAll(store, lists, FilterUpdater.Check.STALE).size)
