@@ -177,8 +177,10 @@ internal fun dnsTableLoaded(result: String): Boolean =
     runCatching { Json.parseToJsonElement(result).jsonObject["ok"]?.jsonPrimitive?.content == "true" }.getOrDefault(false)
 
 /**
- * Runs in the :core process. Owns the TUN device and the Rust engine; everything that changes
- * protection state runs on one serial dispatcher, so start/stop/reconfigure never race.
+ * Runs in the :core process. Owns the TUN device and the Rust engine. Every task that reads or
+ * changes the protection's state goes through [serially] (the [lifecycle] lock on the serial
+ * dispatcher, which alone lets the next task run while one waits), and a command's end decides
+ * the card and `stopSelf` together ([serviceEnds]).
  */
 class AdusterVpnService : VpnService() {
 

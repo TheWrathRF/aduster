@@ -228,8 +228,9 @@ the app, and it is used only for browsers. Without it, Aduster still filters by 
 <summary>What if a site breaks?</summary>
 
 Open Filters › Custom and enter the site under Fix a site: it lists what Aduster did there and
-offers the fix, such as Allow on this site or Never decrypt. You can also tap a blocked row in
-the Log and allow it, or pause Aduster for a while from Home.
+offers the fix, such as Allow on this site or Never decrypt. From the browser, share the page
+to Aduster: it can stop filtering that site for 15 minutes or apply the same fixes. You can also
+tap a blocked row in the Log and allow it, or pause Aduster for a while from Home.
 
 </details>
 

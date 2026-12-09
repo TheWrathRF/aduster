@@ -131,8 +131,6 @@ fun HomeScreen(
     val iconVersion by vm.iconVersion.collectAsStateWithLifecycle()
     var pauseSheet by remember { mutableStateOf(false) }
     var offDialog by remember { mutableStateOf(false) }
-    // The top lists' share lines rise once, like the chart's bars, not each time Home is shown.
-    // By row: each rises the first time it shows (rows further down compose only when scrolled to).
 
     // Until the core answers, the state comes from what the user last chose and the
     // buttons wait: no false "Off" and no tap on a "Turn on" that is not real. Before even
@@ -271,7 +269,7 @@ fun HomeScreen(
         if (setupRow != null && setupRow.warn) item(key = "setup-row") { SetupRowCard(setupRow) }
 
         item(key = "numbers") {
-            // Today's blocked count, its breakdown, and the 30-day chart above the fold.
+            // Today's blocked count, its share of requests, and this week's chart above the fold.
             Card(Modifier.padding(top = 12.dp)) {
                 val trend = remember(stats.history, stats.day, stats.blocked) {
                     weekTrend(app.aduster.ui.historySlots(stats.history, DayStat(stats.day, stats.queries, stats.blocked), 14))
