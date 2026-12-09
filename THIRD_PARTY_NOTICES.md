@@ -64,9 +64,9 @@ Settings › About › Open-source licences.
 | rustls-webpki | 0.103.16 | ISC |
 | rustversion | 1.0.23 | Apache-2.0 |
 | scopeguard | 1.2.0 | Apache-2.0 |
-| serde | 1.0.229 | Apache-2.0 |
-| serde_core | 1.0.229 | Apache-2.0 |
-| serde_derive | 1.0.229 | Apache-2.0 |
+| serde | 1.0.230 | Apache-2.0 |
+| serde_core | 1.0.230 | Apache-2.0 |
+| serde_derive | 1.0.230 | Apache-2.0 |
 | serde_json | 1.0.157 | Apache-2.0 |
 | slab | 0.4.12 | MIT |
 | smallvec | 1.16.1 | Apache-2.0 |
