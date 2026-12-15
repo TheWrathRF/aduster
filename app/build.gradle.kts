@@ -135,7 +135,7 @@ abstract class CargoNdkBuild @Inject constructor(private val exec: ExecOperation
             commandLine(
                 cargo.get(), "ndk", "-t", "arm64-v8a", "-P", "33",
                 "-o", outputDir.get().asFile.absolutePath,
-                "build", "--release", "-p", "aduster-ffi", "--config", remapPaths(core),
+                "build", "--release", "--locked", "-p", "aduster-ffi", "--config", remapPaths(core),
             )
         }
     }
