@@ -35,6 +35,12 @@ const MAX_UID_LOOKUPS: usize = 32;
 /// At most this many distinct names asked upstream at once; beyond, SERVFAIL at once (a
 /// burst of unique names would hold a socket each, from the budget every browser connection shares).
 const MAX_INFLIGHT: usize = 512;
+/// At most this many apps wait on one name in flight; beyond, SERVFAIL at once (a flood of one
+/// name would otherwise hold a growing list of waiters until the answer came).
+const MAX_WAITERS: usize = 64;
+/// At most this many packets are read before the loop gets its turn: stop requests, forwards
+/// and answers run between batches, so a flood of queries cannot hold them back.
+pub(crate) const READ_BATCH: usize = 64;
 
 /// The app behind a query: known, or being looked up on the blocking pool.
 enum Uid {
@@ -74,13 +80,56 @@ fn micros(t0: Instant) -> u32 {
     t0.elapsed().as_micros().min(u32::MAX as u128) as u32
 }
 
+/// An app waiting for the answer to a query in flight.
 struct Pending {
+    /// The query's packet up to the end of its question: all an answer made here needs of it
+    /// (the rest, up to ~9 KB of padding or options, is not kept per waiter).
     raw: Vec<u8>,
     q: dns::Query,
     client: SocketAddr,
     resolver: SocketAddr,
     uid: Uid,
     t0: Instant,
+}
+
+impl Pending {
+    fn new(u: &packet::Udp, q: dns::Query, uid: Uid, t0: Instant) -> Self {
+        Pending { raw: u.payload[..q.question_end].to_vec(), q, client: u.src, resolver: u.dst, uid, t0 }
+    }
+}
+
+/// How one [`drain`] ended.
+#[cfg(any(unix, test))]
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Drained {
+    /// The budget ran out: more packets may be waiting.
+    More,
+    /// Nothing more to read for now.
+    Empty,
+    /// End of file: the VPN interface is gone.
+    Eof,
+}
+
+/// Reads packets with `read` (one per call: its length, 0 at the end of the file) and hands each
+/// to `f`, at most `budget` of them.
+#[cfg(any(unix, test))]
+pub(crate) fn drain(budget: usize, buf: &mut [u8], read: &mut dyn FnMut(&mut [u8]) -> io::Result<usize>, f: &mut dyn FnMut(&[u8])) -> io::Result<Drained> {
+    let mut handed = 0;
+    while handed < budget {
+        match read(buf) {
+            Ok(0) => return Ok(Drained::Eof),
+            Ok(n) => {
+                f(&buf[..n]);
+                handed += 1;
+            }
+            Err(e) => match e.kind() {
+                io::ErrorKind::WouldBlock => return Ok(Drained::Empty),
+                io::ErrorKind::Interrupted => continue,
+                _ => return Err(e),
+            },
+        }
+    }
+    Ok(Drained::More)
 }
 
 struct Ctx<W> {
@@ -121,7 +170,7 @@ pub use fd::run;
 
 #[cfg(unix)]
 mod fd {
-    use super::{TunRead, TunWrite, serve};
+    use super::{Drained, READ_BATCH, TunRead, TunWrite, drain, serve};
     use crate::{Shared, cpu};
     use std::io;
     use std::os::fd::{AsRawFd, RawFd};
@@ -150,24 +199,18 @@ mod fd {
         async fn read_batch(&mut self, buf: &mut [u8], f: &mut dyn FnMut(&[u8])) -> io::Result<bool> {
             let fd = self.0.as_raw_fd();
             let mut guard = self.0.readable().await?;
-            loop {
-                let n = unsafe { libc::read(fd, buf.as_mut_ptr().cast(), buf.len()) };
-                if n > 0 {
-                    f(&buf[..n as usize]);
-                    continue;
+            let mut read = |b: &mut [u8]| {
+                let n = unsafe { libc::read(fd, b.as_mut_ptr().cast(), b.len()) };
+                if n >= 0 { Ok(n as usize) } else { Err(io::Error::last_os_error()) }
+            };
+            match drain(READ_BATCH, buf, &mut read, f)? {
+                // Readiness stays: the next call reads on at once, after the loop's turn.
+                Drained::More => Ok(true),
+                Drained::Empty => {
+                    guard.clear_ready();
+                    Ok(true)
                 }
-                if n == 0 {
-                    return Ok(false);
-                }
-                let e = io::Error::last_os_error();
-                match e.kind() {
-                    io::ErrorKind::WouldBlock => {
-                        guard.clear_ready();
-                        return Ok(true);
-                    }
-                    io::ErrorKind::Interrupted => continue,
-                    _ => return Err(e),
-                }
+                Drained::Eof => Ok(false),
             }
         }
     }
@@ -223,8 +266,13 @@ pub(crate) async fn serve<R: TunRead, W: TunWrite + 'static>(shared: Arc<Shared>
     let ctx =
         Rc::new(Ctx { shared, tun: tx, inflight: RefCell::new(HashMap::new()), out: RefCell::new(Vec::with_capacity(9000)), uid_lookups: Arc::default() });
     let mut buf = vec![0u8; 65536];
-    let mut on_packet = |p: &[u8]| handle_packet(&ctx, p);
+    let handed = std::cell::Cell::new(0usize);
+    let mut on_packet = |p: &[u8]| {
+        handed.set(handed.get() + 1);
+        handle_packet(&ctx, p)
+    };
     loop {
+        handed.set(0);
         tokio::select! {
             biased;
             _ = stop.notified() => return Ok(()),
@@ -233,6 +281,11 @@ pub(crate) async fn serve<R: TunRead, W: TunWrite + 'static>(shared: Arc<Shared>
                     return Ok(());
                 }
             }
+        }
+        // A full batch: more may be waiting, and the forwards and answers it started get their
+        // turn first (the reader keeps its readiness, so the next batch is read at once after).
+        if handed.get() >= READ_BATCH {
+            tokio::task::yield_now().await;
         }
     }
 }
@@ -290,7 +343,7 @@ fn answer<W: TunWrite + 'static>(
         }
         Uid::Pending(h) => h,
     };
-    let (ctx, src, dst, raw, q) = (ctx.clone(), u.src, u.dst, u.payload.to_vec(), q.clone());
+    let (ctx, src, dst, raw, q) = (ctx.clone(), u.src, u.dst, u.payload[..q.question_end].to_vec(), q.clone());
     tokio::task::spawn_local(async move {
         let mut h = h;
         let early = tokio::time::timeout(LOCAL_UID_WAIT, &mut h).await;
@@ -390,8 +443,10 @@ fn handle_query<W: TunWrite + 'static>(ctx: &Rc<Ctx<W>>, u: packet::Udp) {
         }
         Lookup::Stale(r, _) => {
             answer(ctx, &u, &q, uid, r, Action::Stale, None, t0);
+            // The refresh counts as a name in flight: beyond the limit the old answer is served
+            // and not refreshed now (the next query for it tries again).
             let mut inflight = ctx.inflight.borrow_mut();
-            if !inflight.contains_key(&key) {
+            if !inflight.contains_key(&key) && inflight.len() < MAX_INFLIGHT {
                 inflight.insert(key.clone(), Vec::new());
                 tokio::task::spawn_local(forward(ctx.clone(), key, u.payload.to_vec()));
             }
@@ -401,22 +456,25 @@ fn handle_query<W: TunWrite + 'static>(ctx: &Rc<Ctx<W>>, u: packet::Udp) {
     }
 
     let mut inflight = ctx.inflight.borrow_mut();
-    if let Some(waiters) = inflight.get_mut(&key) {
-        waiters.push(Pending { raw: u.payload.to_vec(), q, client: u.src, resolver: u.dst, uid, t0 });
+    let waiting = inflight.get(&key).map(Vec::len);
+    if let Some(n) = waiting
+        && n < MAX_WAITERS
+    {
+        inflight.get_mut(&key).expect("in flight").push(Pending::new(&u, q, uid, t0));
         shared.counters.coalesced.fetch_add(1, Ordering::Relaxed);
         return;
     }
-    if inflight.len() >= MAX_INFLIGHT {
+    // Too many apps on one name, or on names at once: failed at once, not queued.
+    if waiting.is_some() || inflight.len() >= MAX_INFLIGHT {
         drop(inflight);
         shared.counters.overload.fetch_add(1, Ordering::Relaxed);
         let r = dns::error_response(u.payload, &q, dns::RCODE_SERVFAIL);
         answer(ctx, &u, &q, uid, r, Action::Failed, None, t0);
         return;
     }
-    let raw = u.payload.to_vec();
-    inflight.insert(key.clone(), vec![Pending { raw: raw.clone(), q, client: u.src, resolver: u.dst, uid, t0 }]);
+    inflight.insert(key.clone(), vec![Pending::new(&u, q, uid, t0)]);
     drop(inflight);
-    tokio::task::spawn_local(forward(ctx.clone(), key, raw));
+    tokio::task::spawn_local(forward(ctx.clone(), key, u.payload.to_vec()));
 }
 
 /// The rule that blocks a name in a CNAME chain (CNAME cloaking: a first-party name that
@@ -762,6 +820,207 @@ mod tests {
             .await;
         stop.notify_one();
         out.0.borrow().iter().filter_map(|p| answer(p)).collect()
+    }
+
+    /// A query packet to `RESOLVER` whose DNS payload is padded with zeros up to `pad` bytes.
+    fn padded_packet(id: u16, name: &str, pad: usize) -> Vec<u8> {
+        let mut dns = dns::build_query(id, name, dns::TYPE_A);
+        dns.resize(pad, 0);
+        let mut out = Vec::new();
+        packet::build_udp(CLIENT.parse().unwrap(), RESOLVER.parse().unwrap(), &dns, &mut out);
+        out
+    }
+
+    /// One read hands over at most [`READ_BATCH`] packets, whatever is waiting: the reader
+    /// then returns so the loop gets its turn. Nothing waiting, and the end of the file, are
+    /// told apart from a full batch.
+    #[test]
+    fn a_read_batch_is_bounded() {
+        let mut buf = vec![0u8; 2048];
+        let mut seen = 0usize;
+        // Packets keep coming; only a runaway reader would see the queue run dry.
+        let mut queued = 10_000;
+        let mut endless = |b: &mut [u8]| {
+            if queued == 0 {
+                return Err(io::ErrorKind::WouldBlock.into());
+            }
+            queued -= 1;
+            b[..4].copy_from_slice(b"pkt!");
+            Ok(4)
+        };
+        let end = drain(READ_BATCH, &mut buf, &mut endless, &mut |_| seen += 1).unwrap();
+        assert_eq!((end, seen), (Drained::More, READ_BATCH), "a flood was read without stopping");
+
+        let mut left = 10;
+        let mut finite = |b: &mut [u8]| {
+            if left == 0 {
+                return Err(io::ErrorKind::WouldBlock.into());
+            }
+            left -= 1;
+            b[0] = 1;
+            Ok(1)
+        };
+        let mut seen = 0usize;
+        assert_eq!(drain(READ_BATCH, &mut buf, &mut finite, &mut |_| seen += 1).unwrap(), Drained::Empty);
+        assert_eq!(seen, 10);
+
+        let mut once = true;
+        let mut then_eof = |b: &mut [u8]| {
+            if std::mem::take(&mut once) {
+                b[0] = 1;
+                return Ok(1);
+            }
+            Ok(0)
+        };
+        assert_eq!(drain(READ_BATCH, &mut buf, &mut then_eof, &mut |_| {}).unwrap(), Drained::Eof);
+
+        let mut interrupted = true;
+        let mut retry = |b: &mut [u8]| {
+            if std::mem::take(&mut interrupted) {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+            b[0] = 1;
+            Ok(1)
+        };
+        let mut seen = 0usize;
+        assert_eq!(drain(2, &mut buf, &mut retry, &mut |_| seen += 1).unwrap(), Drained::More);
+        assert_eq!(seen, 2, "an interrupted read counted against the budget");
+    }
+
+    /// An app waiting on a query in flight keeps what its answer needs: the packet up to the end
+    /// of its question, not the whole padded datagram.
+    #[test]
+    fn a_waiter_keeps_only_its_question() {
+        let p = padded_packet(7, "pad.test", 8000);
+        let packet::Packet::Udp(u) = packet::parse(&p) else { panic!("not a UDP packet") };
+        let q = dns::parse_query(u.payload).unwrap();
+        let w = Pending::new(&u, q.clone(), Uid::Known(-1), Instant::now());
+        assert!(u.payload.len() >= 8000);
+        assert_eq!(w.raw.len(), q.question_end, "the whole {}-byte payload was kept", w.raw.len());
+        // The answers made from it do not need more.
+        let blocked = dns::blocked_response(&w.raw, &q, dns::BlockMode::NullIp, 60);
+        assert_eq!(dns::inspect(&blocked).unwrap().addrs, vec!["0.0.0.0".parse::<IpAddr>().unwrap()]);
+        assert_eq!(dns::rcode_of(&dns::error_response(&w.raw, &q, dns::RCODE_SERVFAIL)), dns::RCODE_SERVFAIL);
+        assert!(dns::truncated_response(&w.raw, &q)[2] & 0x02 != 0);
+    }
+
+    /// Endless queries, as fast as the loop takes them, with one unrelated query among them.
+    struct FloodReader {
+        flood: Vec<u8>,
+        other: Vec<u8>,
+        sent: usize,
+        quit: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl TunRead for FloodReader {
+        async fn read_batch(&mut self, buf: &mut [u8], f: &mut dyn FnMut(&[u8])) -> io::Result<bool> {
+            if self.quit.load(Ordering::SeqCst) {
+                return Ok(false);
+            }
+            let mut feed = |b: &mut [u8]| {
+                if self.quit.load(Ordering::SeqCst) {
+                    return Err(io::ErrorKind::WouldBlock.into());
+                }
+                self.sent += 1;
+                let p = if self.sent == 2000 { &self.other } else { &self.flood };
+                b[..p.len()].copy_from_slice(p);
+                Ok(p.len())
+            };
+            drain(READ_BATCH, buf, &mut feed, f)?;
+            Ok(true)
+        }
+    }
+
+    /// Notes the answer to the unrelated query (id 0xBEEF).
+    struct NoteWriter(Arc<std::sync::atomic::AtomicBool>);
+
+    impl TunWrite for NoteWriter {
+        fn write(&self, bytes: &[u8]) -> bool {
+            if let packet::Packet::Udp(u) = packet::parse(bytes)
+                && dns::id_of(u.payload) == 0xBEEF
+            {
+                self.0.store(true, Ordering::SeqCst);
+            }
+            true
+        }
+    }
+
+    /// A flood of padded queries for one uncached name, faster than the loop reads them: the
+    /// loop still runs the forwards and answers (an unrelated query is answered while the flood
+    /// goes on), a stop request is honoured within a second, and the apps waiting on the name
+    /// stay capped, the rest getting SERVFAIL.
+    #[tokio::test]
+    async fn a_query_flood_does_not_starve_the_loop() {
+        struct Quit(Arc<std::sync::atomic::AtomicBool>);
+        impl Drop for Quit {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+        let (up, _) = fake_resolver(100).await;
+        let shared = shared_with(up);
+        let stop = Arc::new(Notify::new());
+        let quit = Quit(Arc::new(std::sync::atomic::AtomicBool::new(false)));
+        let answered = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let engine = {
+            let (shared, stop, quit, answered) = (shared.clone(), stop.clone(), quit.0.clone(), answered.clone());
+            std::thread::spawn(move || {
+                let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+                let local = tokio::task::LocalSet::new();
+                let reader = FloodReader { flood: padded_packet(1, "flood.test", 4000), other: query_packet(0xBEEF, "other.test", 53), sent: 0, quit };
+                let r = local.block_on(&rt, serve(shared, reader, NoteWriter(answered), stop));
+                let _ = done_tx.send(r.is_ok());
+            })
+        };
+        let t0 = Instant::now();
+        while !answered.load(Ordering::SeqCst) && t0.elapsed() < Duration::from_secs(3) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let answered_in_flood = answered.load(Ordering::SeqCst);
+        stop.notify_one();
+        let stopped = done_rx.recv_timeout(Duration::from_secs(1));
+        drop(quit);
+        assert!(answered_in_flood, "an unrelated query was not answered while the flood went on");
+        assert_eq!(stopped, Ok(true), "the stop request was not honoured within a second");
+        engine.join().unwrap();
+        let coalesced = shared.counters.coalesced.load(Ordering::Relaxed);
+        assert!(coalesced < MAX_WAITERS as u64, "{coalesced} apps waited on one name");
+        assert!(shared.counters.overload.load(Ordering::Relaxed) > 0, "the waiters beyond the cap were not refused");
+    }
+
+    /// Background refreshes of expired answers count against the same limit on names asked
+    /// upstream at once as the lookups apps wait for: a burst of expired names does not open a
+    /// socket (and a 64 KB buffer) each, beyond it. The expired answers are served all the same.
+    #[tokio::test]
+    async fn stale_refreshes_stay_under_the_inflight_limit() {
+        let (up, hits) = fake_resolver(2000).await;
+        let shared = shared_with(up);
+        let n = MAX_INFLIGHT + 100;
+        for i in 0..n {
+            cache_answer(&shared, &format!("n{i}.test"), 1);
+        }
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        let (tx, rx) = mpsc::unbounded_channel();
+        let out = VecWriter::default();
+        let local = tokio::task::LocalSet::new();
+        local.spawn_local(serve(shared.clone(), ChanReader(rx), out.clone(), Arc::new(Notify::new())));
+        local
+            .run_until(async {
+                for i in 0..n {
+                    tx.send(query_packet(i as u16 + 1, &format!("n{i}.test"), 53)).unwrap();
+                }
+                wait_for(&out, n).await;
+                // The refreshes that were started have reached the resolver by now.
+                tokio::time::sleep(Duration::from_millis(400)).await;
+            })
+            .await;
+        for p in out.0.borrow().iter() {
+            let r = answer(p).expect("an answer");
+            assert_eq!(dns::inspect(&r).unwrap().addrs, vec!["9.9.9.9".parse::<IpAddr>().unwrap()], "the expired answer");
+        }
+        let asked = hits.load(Ordering::SeqCst);
+        assert!(asked <= MAX_INFLIGHT, "{asked} refreshes in flight at once, the limit is {MAX_INFLIGHT}");
     }
 
     /// A lookup of the HTTPS filter that joined an app's query is released only once the answer
@@ -1320,8 +1579,8 @@ mod tests {
 
     /// IPv4-only answers: an allowed name's AAAA lookup is answered at
     /// once with no address and never asked upstream, its A lookup as usual, a blocked name keeps
-    /// its block answer, and the proxy's own lookups ask for IPv4 only. Off, paused, or on a
-    /// network that cannot reach IPv4, AAAA lookups go upstream as before.
+    /// its block answer, and the proxy's own lookups ask for IPv4 only. Off, or on a network that
+    /// cannot reach IPv4, AAAA lookups go upstream as before.
     #[tokio::test]
     async fn ipv4_only_answers_aaaa_with_no_address() {
         fn typed(id: u16, name: &str, qtype: u16) -> Vec<u8> {
@@ -1356,6 +1615,31 @@ mod tests {
         shared.set_config(Config { resolve_uids: false, ..Config::default() });
         run_loop(shared.clone(), vec![typed(5, "d.test", dns::TYPE_AAAA)], 1).await;
         assert_eq!(hits.load(Ordering::SeqCst), 4);
+    }
+
+    /// The switch is a workaround for the network, not a filter: a paused protection keeps
+    /// answering AAAA lookups with no address (blocking is what a pause turns off), for the
+    /// tunnel's lookups and the proxy's.
+    #[tokio::test]
+    async fn ipv4_only_answers_stay_on_while_paused() {
+        let (up, hits) = fake_resolver(0).await;
+        let shared = Shared::new(Config { resolve_uids: false, ipv4_only: true, pause_left_ms: Some(i64::MAX as u64), ..Config::default() });
+        let (lists, _) = matcher::compile(&[Source { name: "l", text: "||ads.test^\n", user: false, allow: false }]);
+        let (user, _) = matcher::compile(&[Source { name: "u", text: "", user: true, allow: false }]);
+        shared.set_filters(Filters { lists: Table::from_bytes(lists).unwrap(), user: Table::from_bytes(user).unwrap() });
+        shared.set_network(vec![up], true, true, 1);
+        assert!(!shared.filtering_active(&shared.config.load()), "the pause is not on");
+        let mut aaaa = Vec::new();
+        packet::build_udp(CLIENT.parse().unwrap(), RESOLVER.parse().unwrap(), &dns::build_query(1, "a.test", dns::TYPE_AAAA), &mut aaaa);
+        let got = run_loop(shared.clone(), vec![aaaa], 1).await;
+        assert_eq!(dns::rcode_of(&got[0]), dns::RCODE_NOERROR);
+        assert!(dns::inspect(&got[0]).unwrap().addrs.is_empty(), "an IPv6 address while paused: {:?}", dns::inspect(&got[0]).unwrap().addrs);
+        assert_eq!(hits.load(Ordering::SeqCst), 0, "the AAAA lookup went upstream");
+        // Blocking is off while paused: a listed name is asked as any other.
+        let got = run_loop(shared.clone(), vec![query_packet(2, "ads.test", 53)], 1).await;
+        assert_eq!(dns::inspect(&got[0]).unwrap().addrs, vec!["1.2.3.4".parse::<IpAddr>().unwrap()]);
+        let r = crate::resolve_with(&shared, "b.test", false).await.unwrap();
+        assert!(r.addrs.iter().all(|ip| ip.is_ipv4()), "{:?}", r.addrs);
     }
 
     /// A name an allow rule matches is not blocked for its CNAME chain (user allow and the

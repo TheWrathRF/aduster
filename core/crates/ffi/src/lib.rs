@@ -97,6 +97,7 @@ natives! {
     "nativeResetStats" => native_reset_stats() -> ();
     "nativeTrimMemory" => native_trim_memory(jboolean) -> ();
     "nativeScreenOff" => native_screen_off() -> ();
+    "nativeScreenOn" => native_screen_on() -> ();
     "nativeUnbypass" => native_unbypass(JString) -> jboolean;
     "nativePauseSite" => native_pause_site(JString, jint) -> jboolean;
     "nativePersist" => native_persist() -> ();
@@ -183,7 +184,7 @@ fn natives_match_kotlin() {
     let mut registered: Vec<(String, String)> = natives().into_iter().map(|(n, s, _)| (n.to_string(), s)).collect();
     declared.sort();
     registered.sort();
-    assert_eq!(declared.len(), 32);
+    assert_eq!(declared.len(), 33);
     assert_eq!(registered, declared);
 }
 
@@ -735,6 +736,16 @@ extern "system" fn native_screen_off(_env: JNIEnv, _: JClass) {
             s.screen_off();
         }
         dnsengine::release_free_memory();
+    })
+}
+
+/// The screen came on: encrypted resolver connections are kept open between queries again
+/// (while it is off, each one goes as its last query ends).
+extern "system" fn native_screen_on(_env: JNIEnv, _: JClass) {
+    guard("screen on", (), || {
+        if let Some(s) = shared() {
+            s.screen_on();
+        }
     })
 }
 

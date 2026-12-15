@@ -24,7 +24,7 @@ use serde::Deserialize;
 use std::collections::HashSet;
 use std::net::SocketAddr;
 use std::num::NonZeroUsize;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -189,6 +189,8 @@ pub struct Shared {
     /// guard: a name that turns local shortly after on the same network is an attack, not split
     /// DNS). Stored in a two-window Bloom filter so wildcard subdomain floods cannot evict entries.
     public_seen: Mutex<PublicSeen>,
+    /// The screen, as the app last reported it (unknown until it reports it coming on).
+    screen: AtomicU8,
     /// In-flight lookups of the proxy path, so parallel connections to one new name share a
     /// single upstream query.
     pub(crate) lookups: Mutex<std::collections::HashMap<cache::Key, Waiters>>,
@@ -220,19 +222,34 @@ struct Episode {
     lookups: u64,
 }
 
+/// What the app has said about the screen ([`Shared::screen_on`], [`Shared::screen_off`]).
+const SCREEN_UNKNOWN: u8 = 0;
+const SCREEN_ON: u8 = 1;
+const SCREEN_OFF: u8 = 2;
+
 const PERSIST_EVERY_SECS: u64 = 15 * 60;
 /// How long a public answer for a name counts for the rebinding guard.
 const PUBLIC_SEEN_MS: u64 = 10 * 60 * 1000;
-const PUBLIC_SEEN_WORDS: usize = 2048;
+const PUBLIC_SEEN_WORDS: usize = 4096;
 const PUBLIC_SEEN_BITS: usize = PUBLIC_SEEN_WORDS * 64;
+/// Names one window takes before it stops vouching: with 5 hashes over 262,144 bits, about one
+/// name in a hundred that was never added would read as added at this point, and far more beyond.
+const PUBLIC_SEEN_MAX_NAMES: u32 = 26_000;
 
-/// Fixed-size two-window Bloom filter (32 KiB) of hostnames that resolved to a public address on
-/// the current network. Immune to LRU eviction by subdomain floods and cleared on network change.
+/// Fixed-size two-window Bloom filter (64 KiB: 32 KiB a window) of hostnames that resolved to a
+/// public address on the current network. Immune to LRU eviction by subdomain floods and cleared
+/// on network change. A window that took [`PUBLIC_SEEN_MAX_NAMES`] names no longer answers (a flood
+/// of wildcard names fills it): "not seen" is the safe answer, the caller's own check (the
+/// answer's TTL, asked again) then decides, so a split-DNS name is never mistaken for a
+/// rebinding one because the filter was full.
 struct PublicSeen {
     net_gen: u64,
     bucket: u64,
     cur: Box<[u64; PUBLIC_SEEN_WORDS]>,
     prev: Box<[u64; PUBLIC_SEEN_WORDS]>,
+    /// Names added to each window.
+    cur_names: u32,
+    prev_names: u32,
     h1: std::collections::hash_map::RandomState,
     h2: std::collections::hash_map::RandomState,
 }
@@ -244,6 +261,8 @@ impl PublicSeen {
             bucket: 0,
             cur: vec![0u64; PUBLIC_SEEN_WORDS].into_boxed_slice().try_into().unwrap(),
             prev: vec![0u64; PUBLIC_SEEN_WORDS].into_boxed_slice().try_into().unwrap(),
+            cur_names: 0,
+            prev_names: 0,
             h1: std::collections::hash_map::RandomState::new(),
             h2: std::collections::hash_map::RandomState::new(),
         }
@@ -273,18 +292,30 @@ impl PublicSeen {
         if self.net_gen != net_gen {
             self.cur.fill(0);
             self.prev.fill(0);
+            (self.cur_names, self.prev_names) = (0, 0);
             self.net_gen = net_gen;
             self.bucket = bucket;
         } else if bucket == self.bucket.saturating_add(1) {
             std::mem::swap(&mut self.cur, &mut self.prev);
+            self.prev_names = self.cur_names;
             self.cur.fill(0);
+            self.cur_names = 0;
             self.bucket = bucket;
         } else if bucket > self.bucket {
             self.cur.fill(0);
             self.prev.fill(0);
+            (self.cur_names, self.prev_names) = (0, 0);
             self.bucket = bucket;
         }
+        // A full window takes no more: it is not asked any more either.
+        if self.cur_names >= PUBLIC_SEEN_MAX_NAMES {
+            return;
+        }
         let (h1, h2) = self.hashes(name);
+        // A name noted again (every refresh of its answer does) is not a new name.
+        if !Self::has(&self.cur, h1, h2) {
+            self.cur_names += 1;
+        }
         Self::set(&mut self.cur, h1, h2);
     }
 
@@ -294,10 +325,12 @@ impl PublicSeen {
         }
         let bucket = now_ms / PUBLIC_SEEN_MS;
         let (h1, h2) = self.hashes(name);
+        // A window that took too many names is left out: it would vouch for names it never saw.
+        let cur = self.cur_names < PUBLIC_SEEN_MAX_NAMES && Self::has(&self.cur, h1, h2);
         if bucket == self.bucket {
-            Self::has(&self.cur, h1, h2) || Self::has(&self.prev, h1, h2)
+            cur || (self.prev_names < PUBLIC_SEEN_MAX_NAMES && Self::has(&self.prev, h1, h2))
         } else if bucket == self.bucket.saturating_add(1) {
-            Self::has(&self.cur, h1, h2)
+            cur
         } else {
             false
         }
@@ -342,6 +375,7 @@ impl Shared {
             net_announced: Mutex::new(String::new()),
             search_domains: ArcSwap::from_pointee(Vec::new()),
             public_seen: Mutex::new(PublicSeen::new()),
+            screen: AtomicU8::new(SCREEN_UNKNOWN),
             lookups: Mutex::new(std::collections::HashMap::new()),
             log_seen: Mutex::new(LruCache::new(NonZeroUsize::new(512).unwrap())),
             log_seen_key: std::collections::hash_map::RandomState::new(),
@@ -363,7 +397,10 @@ impl Shared {
                         self.upstream.store(Arc::new(u));
                         // After the store: a network report on another thread meanwhile either
                         // wrote the families before this read or reaches the new resolver itself.
-                        self.upstream.load().set_families(self.has_v4.load(Ordering::SeqCst), self.has_v6.load(Ordering::SeqCst));
+                        let up = self.upstream.load();
+                        up.set_families(self.has_v4.load(Ordering::SeqCst), self.has_v6.load(Ordering::SeqCst));
+                        up.set_screen_off(self.screen.load(Ordering::Acquire) == SCREEN_OFF);
+                        drop(up);
                         *cur = config.upstream.clone();
                         // Answers from the previous resolver may differ (e.g. ISP-level blocking),
                         // also one still on its way: it is not kept (`keep_answer`, which reads
@@ -808,11 +845,11 @@ impl Shared {
         cfg.pause_until_boot == 0 || clock::boot_ms() >= cfg.pause_until_boot
     }
 
-    /// AAAA lookups get no address now: the switch is on, filtering is not paused, and the
-    /// network reaches IPv4 (directly or through NAT64), so leaving IPv6 out never leaves an app
-    /// without an address.
+    /// AAAA lookups get no address now: the switch is on and the network reaches IPv4 (directly
+    /// or through NAT64), so leaving IPv6 out never leaves an app without an address. A pause
+    /// does not turn it off: it works around the network, it is not a filter.
     pub fn ipv4_only(&self, cfg: &Config) -> bool {
-        cfg.ipv4_only && self.has_v4.load(Ordering::Relaxed) && self.filtering_active(cfg)
+        cfg.ipv4_only && self.has_v4.load(Ordering::Relaxed)
     }
 
     pub fn lookup_uid(&self, proto: u8, src: SocketAddr, dst: SocketAddr) -> i32 {
@@ -948,10 +985,24 @@ impl Shared {
     }
 
     /// The screen went off (an event, no timer): unsaved stats are written, and encrypted
-    /// resolver connections idle a moment are closed before the phone sleeps.
+    /// resolver connections idle a moment are closed before the phone sleeps. Once the app also
+    /// reports the screen coming on ([`Shared::screen_on`]), a connection opened while the screen
+    /// stays off is closed when its last query ends (nothing else would close it before the phone
+    /// sleeps: the idle timer stops with it). An app that never reports it keeps the one close.
     pub fn screen_off(&self) {
         self.persist_stats();
-        self.upstream.load().close_idle();
+        let up = self.upstream.load();
+        up.close_idle();
+        if self.screen.load(Ordering::Acquire) != SCREEN_UNKNOWN {
+            self.screen.store(SCREEN_OFF, Ordering::Release);
+            up.set_screen_off(true);
+        }
+    }
+
+    /// The screen came on: connections are kept again.
+    pub fn screen_on(&self) {
+        self.screen.store(SCREEN_ON, Ordering::Release);
+        self.upstream.load().set_screen_off(false);
     }
 
     /// Memory pressure: freed memory goes back to the system, nothing else. Android calls this
@@ -2026,6 +2077,45 @@ mod tests {
         assert_eq!(s.upstream.load().dials(), 2, "the screen going off keeps closing it");
     }
 
+    /// Once the app reports the screen state, a connection opened while the screen is off goes as
+    /// its last query ends (the screen-off event is over by then, and nothing else would close it
+    /// before the phone sleeps); with the screen on again, connections are kept. An app that never
+    /// reports the screen coming on keeps the one close at screen-off and nothing more.
+    #[tokio::test]
+    async fn connections_opened_with_the_screen_off_are_closed_after_their_query() {
+        let (doh, _) = upstream::testing::doh_answering(Some([1, 2, 3, 4])).await;
+        let s = Shared::new(Config::default());
+        s.upstream.store(Arc::new(doh));
+        s.set_network(vec!["127.0.0.1:53".parse().unwrap()], true, false, 1);
+        let q = dns::build_query(1, "a.test", dns::TYPE_A);
+        let ask = || async { s.upstream_exchange(&q, || true).await.unwrap() };
+        ask().await;
+        s.screen_off();
+        ask().await;
+        assert_eq!(s.upstream.load().dials(), 1, "not closed per query before the app reported the screen coming on (only the one close at screen-off)");
+        s.screen_on();
+        ask().await;
+        assert_eq!(s.upstream.load().dials(), 1, "closed with the screen on");
+        s.screen_off();
+        ask().await;
+        assert!(!s.upstream.load().has_connection(), "kept open with the screen off");
+        ask().await;
+        assert_eq!(s.upstream.load().dials(), 2, "a new connection for the query after the one that closed it");
+        assert!(!s.upstream.load().has_connection());
+        s.screen_on();
+        ask().await;
+        ask().await;
+        assert_eq!(s.upstream.load().dials(), 3, "closed again with the screen on");
+        // A resolver chosen while the screen is off closes its connections too.
+        s.screen_off();
+        let mut cfg = (**s.config.load()).clone();
+        cfg.upstream = UpstreamConfig::Dot { host: "dns.test".into(), port: 853, bootstrap: vec!["192.0.2.1".parse().unwrap()] };
+        s.set_config(cfg);
+        assert!(s.upstream.load().screen_is_off(), "the new resolver did not learn that the screen is off");
+        s.screen_on();
+        assert!(!s.upstream.load().screen_is_off());
+    }
+
     /// A second page's block of a host already logged this minute gets its own Log row (the
     /// row the user allows the host from for that page); the same page's repeats do not.
     #[test]
@@ -2119,6 +2209,34 @@ mod tests {
         assert!(!s.saw_public_recently("never-seen.example"), "unseen host must not match");
         s.set_network(vec!["198.51.100.53:53".parse().unwrap()], true, false, 2);
         assert!(!s.saw_public_recently("rebind.attacker.test"), "network change must clear public_seen");
+    }
+
+    /// A flood of public names past what the filter can tell apart makes it say "not seen" for
+    /// everything, instead of "seen" for names that were never answered publicly (which would turn
+    /// a split-DNS name into a rebinding suspect): the caller then falls back to its own check.
+    /// The window that was not flooded still answers.
+    #[test]
+    fn a_saturated_public_seen_stops_vouching() {
+        let never = |p: &PublicSeen, now: u64| (0..2000).filter(|i| p.contains(&format!("never{i}.other.example"), 1, now)).count();
+        let mut p = PublicSeen::new();
+        p.insert("early.example", 1, 0);
+        assert!(p.contains("early.example", 1, 0));
+        for i in 0..60_000 {
+            p.insert(&format!("n{i}.flood.example"), 1, 0);
+        }
+        assert_eq!(never(&p, 0), 0, "names never answered publicly were taken for seen");
+        assert!(!p.contains("n7.flood.example", 1, 0), "a saturated window still vouched");
+        // The next window starts clean, and the flooded one (now the previous) is left out.
+        p.insert("later.example", 1, PUBLIC_SEEN_MS);
+        assert!(p.contains("later.example", 1, PUBLIC_SEEN_MS));
+        assert_eq!(never(&p, PUBLIC_SEEN_MS), 0, "the flooded window was trusted after the switch");
+        assert!(!p.contains("early.example", 1, PUBLIC_SEEN_MS), "the flooded window vouched for a name");
+        // The same name noted again and again does not fill it.
+        let mut q = PublicSeen::new();
+        for _ in 0..100_000 {
+            q.insert("same.example", 1, 0);
+        }
+        assert!(q.contains("same.example", 1, 0), "repeats saturated the filter");
     }
 
     /// A TLS name-mismatch error on a custom encrypted resolver redacts the user's profile

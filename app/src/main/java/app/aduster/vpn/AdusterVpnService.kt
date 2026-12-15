@@ -16,6 +16,7 @@ import android.net.VpnService
 import android.os.Build
 import android.os.IBinder
 import android.os.ParcelFileDescriptor
+import android.os.PowerManager
 import android.os.SystemClock
 import android.security.KeyChain
 import android.service.quicksettings.TileService
@@ -396,6 +397,8 @@ class AdusterVpnService : VpnService() {
                 // The widget refreshes only when someone can actually see it. The trust-store
                 // broadcast is the main signal; a rare, cheap alias check here is the safety net.
                 Intent.ACTION_SCREEN_ON -> {
+                    // In turn with the screen-off chore, so the engine ends up with the last state.
+                    chores.launch { NativeCore.nativeScreenOn() }
                     // A timed pause that ran out while the screen was off: the engine already
                     // filters again (it compares times), the card and the timeline catch up now
                     // instead of when the inexact alarm runs. No new wakeup.
@@ -699,6 +702,10 @@ class AdusterVpnService : VpnService() {
         pauseDeadlineBoot = pauseDeadline(pausedUntil, System.currentTimeMillis(), SystemClock.elapsedRealtime())
         initEngine()
         engineReady = true
+        // The engine closes encrypted DNS connections after each query while the screen is off
+        // once it knows the screen's state; it learns it here and from each screen-on. Asked in
+        // turn with the screen-off chore, so a screen going off meanwhile wins.
+        chores.launch { if (getSystemService(PowerManager::class.java)?.isInteractive == true) NativeCore.nativeScreenOn() }
         // This process starts: if the last one ended while protecting, the timeline says so now
         // (Home explains why it is off), not only at the next start of protection.
         noteUnrecordedStop()

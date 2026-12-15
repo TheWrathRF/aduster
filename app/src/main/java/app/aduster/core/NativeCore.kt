@@ -63,6 +63,8 @@ object NativeCore {
     @JvmStatic external fun nativeTrimMemory(severe: Boolean)
     /** Screen off: writes stats, closes idle encrypted DNS connections, frees heap. */
     @JvmStatic external fun nativeScreenOff()
+    /** Screen on: encrypted DNS connections are kept open between queries again. */
+    @JvmStatic external fun nativeScreenOn()
     /** Ends the bot-check bypass of [host] ("Filter again"); true if it was bypassed. */
     @JvmStatic external fun nativeUnbypass(host: String): Boolean
     @JvmStatic external fun nativePauseSite(host: String, minutes: Int): Boolean
