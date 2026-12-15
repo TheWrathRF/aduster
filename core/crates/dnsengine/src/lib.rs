@@ -222,7 +222,8 @@ struct Episode {
     lookups: u64,
 }
 
-/// What the app has said about the screen ([`Shared::screen_on`], [`Shared::screen_off`]).
+/// What the app has said about the screen ([`Shared::screen_on`], [`Shared::screen_off`]);
+/// unknown until its first report.
 const SCREEN_UNKNOWN: u8 = 0;
 const SCREEN_ON: u8 = 1;
 const SCREEN_OFF: u8 = 2;
@@ -399,7 +400,15 @@ impl Shared {
                         // wrote the families before this read or reaches the new resolver itself.
                         let up = self.upstream.load();
                         up.set_families(self.has_v4.load(Ordering::SeqCst), self.has_v6.load(Ordering::SeqCst));
-                        up.set_screen_off(self.screen.load(Ordering::Acquire) == SCREEN_OFF);
+                        // Read again after telling it: a screen change meanwhile may have reached
+                        // the resolver before this one (it loaded the new one, or the old one).
+                        loop {
+                            let off = self.screen.load(Ordering::SeqCst) == SCREEN_OFF;
+                            up.set_screen_off(off);
+                            if (self.screen.load(Ordering::SeqCst) == SCREEN_OFF) == off {
+                                break;
+                            }
+                        }
                         drop(up);
                         *cur = config.upstream.clone();
                         // Answers from the previous resolver may differ (e.g. ISP-level blocking),
@@ -984,24 +993,22 @@ impl Shared {
         }
     }
 
-    /// The screen went off (an event, no timer): unsaved stats are written, and encrypted
-    /// resolver connections idle a moment are closed before the phone sleeps. Once the app also
-    /// reports the screen coming on ([`Shared::screen_on`]), a connection opened while the screen
-    /// stays off is closed when its last query ends (nothing else would close it before the phone
-    /// sleeps: the idle timer stops with it). An app that never reports it keeps the one close.
+    /// The screen went off (an event, no timer; the app also reports it when the engine starts
+    /// with the screen off): unsaved stats are written, and until the screen comes on again
+    /// ([`Shared::screen_on`]) an encrypted resolver connection is closed as soon as no query is
+    /// on it, now and after each query (nothing else would close it before the phone sleeps: the
+    /// idle timer stops with it, and the server closing it later would wake the phone).
     pub fn screen_off(&self) {
         self.persist_stats();
-        let up = self.upstream.load();
-        up.close_idle();
-        if self.screen.load(Ordering::Acquire) != SCREEN_UNKNOWN {
-            self.screen.store(SCREEN_OFF, Ordering::Release);
-            up.set_screen_off(true);
-        }
+        // The state first: a resolver chosen meanwhile reads it (`set_config`), or is the one
+        // loaded here.
+        self.screen.store(SCREEN_OFF, Ordering::SeqCst);
+        self.upstream.load().set_screen_off(true);
     }
 
     /// The screen came on: connections are kept again.
     pub fn screen_on(&self) {
-        self.screen.store(SCREEN_ON, Ordering::Release);
+        self.screen.store(SCREEN_ON, Ordering::SeqCst);
         self.upstream.load().set_screen_off(false);
     }
 
@@ -2077,12 +2084,12 @@ mod tests {
         assert_eq!(s.upstream.load().dials(), 2, "the screen going off keeps closing it");
     }
 
-    /// Once the app reports the screen state, a connection opened while the screen is off goes as
-    /// its last query ends (the screen-off event is over by then, and nothing else would close it
-    /// before the phone sleeps); with the screen on again, connections are kept. An app that never
-    /// reports the screen coming on keeps the one close at screen-off and nothing more.
+    /// While the screen is off, an encrypted connection goes as soon as no query is on it: at the
+    /// screen-off itself, even one used a moment before (nothing else would close it before the
+    /// phone sleeps), and after each query while it stays off, also when the engine started with
+    /// the screen off (no screen-on came first). With the screen on, connections are kept.
     #[tokio::test]
-    async fn connections_opened_with_the_screen_off_are_closed_after_their_query() {
+    async fn connections_are_closed_after_their_query_while_the_screen_is_off() {
         let (doh, _) = upstream::testing::doh_answering(Some([1, 2, 3, 4])).await;
         let s = Shared::new(Config::default());
         s.upstream.store(Arc::new(doh));
@@ -2091,23 +2098,18 @@ mod tests {
         let ask = || async { s.upstream_exchange(&q, || true).await.unwrap() };
         ask().await;
         s.screen_off();
+        assert!(!s.upstream.load().has_connection(), "a connection used a moment before the screen went off stayed open");
         ask().await;
-        assert_eq!(s.upstream.load().dials(), 1, "not closed per query before the app reported the screen coming on (only the one close at screen-off)");
+        assert!(!s.upstream.load().has_connection(), "a connection opened with the screen off stayed after its query");
+        assert_eq!(s.upstream.load().dials(), 2);
         s.screen_on();
         ask().await;
-        assert_eq!(s.upstream.load().dials(), 1, "closed with the screen on");
+        ask().await;
+        assert_eq!(s.upstream.load().dials(), 3, "closed with the screen on");
+        assert!(s.upstream.load().has_connection());
         s.screen_off();
-        ask().await;
-        assert!(!s.upstream.load().has_connection(), "kept open with the screen off");
-        ask().await;
-        assert_eq!(s.upstream.load().dials(), 2, "a new connection for the query after the one that closed it");
-        assert!(!s.upstream.load().has_connection());
-        s.screen_on();
-        ask().await;
-        ask().await;
-        assert_eq!(s.upstream.load().dials(), 3, "closed again with the screen on");
+        assert!(!s.upstream.load().has_connection(), "kept open at screen-off");
         // A resolver chosen while the screen is off closes its connections too.
-        s.screen_off();
         let mut cfg = (**s.config.load()).clone();
         cfg.upstream = UpstreamConfig::Dot { host: "dns.test".into(), port: 853, bootstrap: vec!["192.0.2.1".parse().unwrap()] };
         s.set_config(cfg);

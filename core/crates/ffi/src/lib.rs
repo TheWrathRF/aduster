@@ -728,8 +728,9 @@ extern "system" fn native_trim_memory(_env: JNIEnv, _: JClass, severe: jboolean)
     })
 }
 
-/// The screen went off: unsaved stats are written, idle encrypted resolver connections closed
-/// and freed memory returned to the kernel.
+/// The screen went off (or the engine started with it off): unsaved stats are written, encrypted
+/// resolver connections closed as soon as no query is on them until the screen comes on, and
+/// freed memory returned to the kernel.
 extern "system" fn native_screen_off(_env: JNIEnv, _: JClass) {
     guard("screen off", (), || {
         if let Some(s) = shared() {

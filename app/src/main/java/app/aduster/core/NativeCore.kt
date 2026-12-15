@@ -61,7 +61,7 @@ object NativeCore {
      * browses too).
      */
     @JvmStatic external fun nativeTrimMemory(severe: Boolean)
-    /** Screen off: writes stats, closes idle encrypted DNS connections, frees heap. */
+    /** Screen off: writes stats, closes encrypted DNS connections once no query is on them, frees heap. */
     @JvmStatic external fun nativeScreenOff()
     /** Screen on: encrypted DNS connections are kept open between queries again. */
     @JvmStatic external fun nativeScreenOn()

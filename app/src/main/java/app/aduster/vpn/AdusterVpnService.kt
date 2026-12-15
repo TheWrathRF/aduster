@@ -702,10 +702,12 @@ class AdusterVpnService : VpnService() {
         pauseDeadlineBoot = pauseDeadline(pausedUntil, System.currentTimeMillis(), SystemClock.elapsedRealtime())
         initEngine()
         engineReady = true
-        // The engine closes encrypted DNS connections after each query while the screen is off
-        // once it knows the screen's state; it learns it here and from each screen-on. Asked in
-        // turn with the screen-off chore, so a screen going off meanwhile wins.
-        chores.launch { if (getSystemService(PowerManager::class.java)?.isInteractive == true) NativeCore.nativeScreenOn() }
+        // While the screen is off the engine closes encrypted DNS connections as soon as no query
+        // is on them; it learns the screen's state here, once, and from each screen-on and
+        // screen-off. Read in turn with those chores, so the last change wins.
+        chores.launch {
+            if (getSystemService(PowerManager::class.java)?.isInteractive == false) NativeCore.nativeScreenOff() else NativeCore.nativeScreenOn()
+        }
         // This process starts: if the last one ended while protecting, the timeline says so now
         // (Home explains why it is off), not only at the next start of protection.
         noteUnrecordedStop()
