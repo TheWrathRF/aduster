@@ -1,5 +1,6 @@
 package app.aduster.core
 
+import android.content.Context
 import android.net.ConnectivityManager
 import java.net.InetAddress
 import java.net.InetSocketAddress
@@ -19,8 +20,11 @@ object NativeCore {
     var engineExitListener: (() -> Unit)? = null
 
     @JvmStatic external fun nativeInit(configJson: String): Boolean
-    /** Whether this copy may start protection; [nativeStart] refuses when it may not. */
-    @JvmStatic external fun nativeIntact(): Boolean
+    /**
+     * Whether this copy may start protection; [nativeStart] refuses when it may not. [context]
+     * tells the engine this app's package and APK path through public Android calls.
+     */
+    @JvmStatic external fun nativeIntact(context: Context): Boolean
     @JvmStatic external fun nativeStart(tunFd: Int): Boolean
     @JvmStatic external fun nativeStop()
     @JvmStatic external fun nativeIsRunning(): Boolean

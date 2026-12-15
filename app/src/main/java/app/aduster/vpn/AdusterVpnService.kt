@@ -307,7 +307,7 @@ class AdusterVpnService : VpnService() {
     @Volatile
     private var settings = Settings()
     /** This copy is the released one (a re-signed copy refuses to start protection); asked once. */
-    private val intact by lazy { NativeCore.nativeIntact() }
+    private val intact by lazy { NativeCore.nativeIntact(this) }
     /** Settings read and the engine configured (stats, Home's counts): cheap, done at creation. */
     @Volatile
     private var engineReady = false

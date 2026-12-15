@@ -4,7 +4,7 @@
 
 use dnsengine::runner::EngineSlot;
 use dnsengine::{Config, Shared};
-use jni::objects::{GlobalRef, JClass, JStaticMethodID, JString};
+use jni::objects::{GlobalRef, JClass, JObject, JStaticMethodID, JString};
 use jni::signature::{Primitive, ReturnType};
 use jni::sys::{JNI_FALSE, JNI_TRUE, JNI_VERSION_1_6, jboolean, jint, jlong, jvalue};
 use jni::{JNIEnv, JavaVM};
@@ -52,6 +52,12 @@ impl JniType for jlong {
 impl JniType for () {
     const CODE: &'static str = "V";
 }
+/// An `android.content.Context` argument.
+#[repr(transparent)]
+struct JContext<'a>(JObject<'a>);
+impl JniType for JContext<'_> {
+    const CODE: &'static str = "Landroid/content/Context;";
+}
 
 /// The `NativeCore` methods, registered in `JNI_OnLoad` so the library exports nothing else.
 /// Each JNI signature is built from the types listed here, and the cast to a function pointer of
@@ -70,7 +76,7 @@ macro_rules! natives {
 
 natives! {
     "nativeInit" => native_init(JString) -> jboolean;
-    "nativeIntact" => native_intact() -> jboolean;
+    "nativeIntact" => native_intact(JContext) -> jboolean;
     "nativeStart" => native_start(jint) -> jboolean;
     "nativeStop" => native_stop() -> ();
     "nativeIsRunning" => native_is_running() -> jboolean;
@@ -147,6 +153,7 @@ fn natives_match_kotlin() {
         "Boolean" => "Z",
         "Int" => "I",
         "Long" => "J",
+        "Context" => "Landroid/content/Context;",
         "" => "V",
         other => panic!("no JNI code for Kotlin type {other}"),
     };
@@ -321,21 +328,23 @@ extern "system" fn native_init(mut env: JNIEnv, _: JClass, config: JString) -> j
     })
 }
 
-/// Reads the running app's package name and APK path from Android's framework so `proxy::intact`
-/// checks the running process's own installed package.
+/// Reads the running app's package name and APK path so `proxy::intact` checks the running
+/// process's own installed package: from `context` through public Android calls when given (the
+/// app's own `Context`), else from the framework's `ActivityThread.currentApplication()`, which
+/// is not public API and may be closed by a later Android (then every genuine copy would refuse
+/// to start). `intact` still checks the APK the library itself was loaded from, which no caller
+/// names.
 #[cfg(target_os = "android")]
-fn ensure_app_origin(env: &mut JNIEnv) {
+fn ensure_app_origin(env: &mut JNIEnv, context: Option<&JObject>) {
     static DONE: OnceLock<()> = OnceLock::new();
     if DONE.get().is_some() {
         return;
     }
-    let read = |env: &mut JNIEnv| -> Option<(String, String)> {
-        let at = env.find_class("android/app/ActivityThread").ok()?;
-        let app = env.call_static_method(at, "currentApplication", "()Landroid/app/Application;", &[]).ok()?.l().ok()?;
+    let from_app = |env: &mut JNIEnv, app: &JObject| -> Option<(String, String)> {
         if app.is_null() {
             return None;
         }
-        let info = env.call_method(&app, "getApplicationInfo", "()Landroid/content/pm/ApplicationInfo;", &[]).ok()?.l().ok()?;
+        let info = env.call_method(app, "getApplicationInfo", "()Landroid/content/pm/ApplicationInfo;", &[]).ok()?.l().ok()?;
         if info.is_null() {
             return None;
         }
@@ -348,7 +357,19 @@ fn ensure_app_origin(env: &mut JNIEnv) {
         let dir: String = env.get_string(&JString::from(dir_obj)).ok()?.into();
         Some((pkg, dir))
     };
-    if let Some((pkg, dir)) = read(env) {
+    let from_thread = |env: &mut JNIEnv| -> Option<(String, String)> {
+        let at = env.find_class("android/app/ActivityThread").ok()?;
+        let app = env.call_static_method(at, "currentApplication", "()Landroid/app/Application;", &[]).ok()?.l().ok()?;
+        from_app(env, &app)
+    };
+    let mut found = context.and_then(|c| from_app(env, c));
+    if found.is_none() {
+        if env.exception_check().unwrap_or(false) {
+            let _ = env.exception_clear();
+        }
+        found = from_thread(env);
+    }
+    if let Some((pkg, dir)) = found {
         proxy::set_app_origin(&pkg, &dir);
         let _ = DONE.set(());
     } else if env.exception_check().unwrap_or(false) {
@@ -357,12 +378,12 @@ fn ensure_app_origin(env: &mut JNIEnv) {
 }
 
 #[cfg(not(target_os = "android"))]
-fn ensure_app_origin(_env: &mut JNIEnv) {}
+fn ensure_app_origin(_env: &mut JNIEnv, _context: Option<&JObject>) {}
 
 /// Whether this copy may start protection; `native_start` refuses when it may not.
-extern "system" fn native_intact(mut env: JNIEnv, _: JClass) -> jboolean {
+extern "system" fn native_intact(mut env: JNIEnv, _: JClass, context: JContext) -> jboolean {
     guard("intact", JNI_FALSE, || {
-        ensure_app_origin(&mut env);
+        ensure_app_origin(&mut env, Some(&context.0));
         if proxy::intact() { JNI_TRUE } else { JNI_FALSE }
     })
 }
@@ -370,7 +391,7 @@ extern "system" fn native_intact(mut env: JNIEnv, _: JClass) -> jboolean {
 /// Starts the TUN loop on its own thread. Takes ownership of `fd`.
 extern "system" fn native_start(mut env: JNIEnv, _: JClass, fd: jint) -> jboolean {
     guard("start", JNI_FALSE, || {
-        ensure_app_origin(&mut env);
+        ensure_app_origin(&mut env, None);
         if !proxy::intact() {
             return JNI_FALSE;
         }
@@ -757,7 +778,7 @@ extern "system" fn native_proxy_available(_env: JNIEnv, _: JClass) -> jboolean {
 extern "system" fn native_proxy_start(mut env: JNIEnv, _: JClass, config: JString) -> jint {
     let json = jstr(&mut env, &config);
     guard("proxy start", -1, || {
-        ensure_app_origin(&mut env);
+        ensure_app_origin(&mut env, None);
         let Some(s) = shared() else { return -1 };
         let cfg: proxy::ProxyConfig = match serde_json::from_str(&json) {
             Ok(c) => c,
