@@ -813,10 +813,13 @@ class UiLogicTest {
         val stored = java.util.concurrent.CountDownLatch(1)
         var saved = false
         lateinit var done: kotlinx.coroutines.Deferred<Boolean>
+        // The save goes on only once its caller is cancelled: a fixed wait let a slow test machine
+        // cancel after the save had already ended, and the test proved nothing.
+        val cancelled = kotlinx.coroutines.CompletableDeferred<Unit>()
         caller.launch {
             done = app.aduster.ui.Saves.launch {
                 started.countDown()
-                kotlinx.coroutines.delay(200)
+                cancelled.await()
                 saved = true
                 true
             }
@@ -825,6 +828,8 @@ class UiLogicTest {
         assertTrue(started.await(5, java.util.concurrent.TimeUnit.SECONDS))
         assertTrue(stored.await(5, java.util.concurrent.TimeUnit.SECONDS))
         caller.cancel()
+        assertFalse("still saving when its caller went", saved)
+        cancelled.complete(Unit)
         assertTrue(kotlinx.coroutines.runBlocking { kotlinx.coroutines.withTimeout(5_000) { done.await() } })
         assertTrue(saved)
     }

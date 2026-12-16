@@ -30,6 +30,7 @@ import app.aduster.ui.filters.siteCheckStep
 import app.aduster.ui.settings.exclusionsSavedAfter
 import app.aduster.ui.settings.exclusionsToSave
 import app.aduster.ui.filters.SiteFixAction
+import app.aduster.ui.filters.EditorDraft
 import app.aduster.ui.filters.activeRuleCount
 import app.aduster.ui.filters.allowSiteRule
 import app.aduster.ui.filters.browserLines
@@ -66,9 +67,17 @@ import java.util.Collections
 /** Pure logic tests for Filters header, phased update progress, Fix a site, copy fixes and separators. */
 class FiltersLogicTest {
     /** One test serves lists from this computer, which the app refuses as a local address. */
+    /** The app's own refusal, put back after each test: a later test class must not run without it. */
+    private val appRefuse = app.aduster.filters.FilterUpdater.refuse
+
     @org.junit.Before
     fun allowTheLocalServer() {
         app.aduster.filters.FilterUpdater.refuse = { null }
+    }
+
+    @org.junit.After
+    fun putTheRefusalBack() {
+        app.aduster.filters.FilterUpdater.refuse = appRefuse
     }
 
     private val english = Device(listOf("en"), "Google")
@@ -607,5 +616,120 @@ class FiltersLogicTest {
         assertEquals(label, hinted.replace("\u200B", ""))
         assertTrue(hinted.contains("DNS-\u200Bover-\u200BHTTPS"))
         assertEquals("Custom", Upstreams.wrappable("Custom"))
+    }
+
+    /**
+     * A rule added elsewhere while My rules is open (Share to Aduster, a Log row's Allow) is
+     * taken into the editor while the user has typed nothing, and leaving the screen saves
+     * nothing over it: the stale editor text was saved over the shared rule on Back.
+     */
+    @Test
+    fun anEditorTakesInAStoredChangeWhileTheUserHasNotTyped() {
+        val shared = "||a.example^\n@@||shared.example^"
+        val d = EditorDraft.loaded("||a.example^").stored(shared)
+        assertFalse("nothing of the user's to save", d.changed)
+        assertEquals(shared, d.text)
+        // The same for the never-decrypt list, compared trimmed at both ends.
+        val n = EditorDraft.loaded("bank.example", trimStart = true).stored("bank.example\nshop.example")
+        assertFalse(n.changed)
+        assertEquals("bank.example\nshop.example", n.text)
+        assertFalse("spaces alone are no change", EditorDraft.loaded("bank.example", trimStart = true).typed("  bank.example\n").changed)
+    }
+
+    /**
+     * What the user typed is kept over a change stored elsewhere and saved once: the app's stop
+     * saves it, and the screen's end right after finds nothing left to save.
+     */
+    @Test
+    fun anEditorSavesTheUsersTextOnce() {
+        var d = EditorDraft.loaded("||a.example^").typed("||a.example^\n||b.example^\n")
+        assertTrue(d.changed)
+        assertEquals("||a.example^\n||b.example^", d.toSave)
+        d = d.stored("||a.example^\n@@||shared.example^")
+        assertEquals("the user's text stays", "||a.example^\n||b.example^\n", d.text)
+        assertTrue(d.changed)
+        d = d.saving()
+        assertFalse("saved at the app's stop: the screen's end saves nothing again", d.changed)
+        d = d.stored("||a.example^\n||b.example^")
+        assertFalse("the stored text caught up", d.changed)
+        assertEquals("||a.example^\n||b.example^\n", d.text)
+        // A save that failed (a full disk) leaves the text changed: it is neither replaced nor lost.
+        val failed = EditorDraft.loaded("x").typed("x\ny").saving().afterSave("x\ny", written = false)
+        assertTrue(failed.changed)
+        assertEquals("x\ny", failed.stored("x").text)
+        // A later save is not undone by an older one ending.
+        val newer = EditorDraft.loaded("x").typed("x\ny").saving().typed("x\ny\nz").saving()
+        assertFalse(newer.afterSave("x\ny", written = false).changed)
+        // Kept across a recreation.
+        assertEquals(d, EditorDraft.restored(d.saveable()))
+    }
+
+    /**
+     * A save on its way is not yet the stored text: the old stored text read meanwhile (a
+     * recreation, or a change stored elsewhere) does not replace what the user typed, and a
+     * save that then fails leaves it to be saved.
+     */
+    @Test
+    fun aSaveOnItsWayKeepsTheUsersText() {
+        val saving = EditorDraft.loaded("A").typed("A\nB").saving()
+        assertEquals("A\nB", saving.stored("A").text)
+        assertFalse("not saved twice", saving.changed)
+        // Recreated while the save is on its way: the old stored text read first.
+        val again = EditorDraft.restored(saving.saveable())!!.stored("A")
+        assertEquals("A\nB", again.text)
+        // Another change stored meanwhile, then the user's save fails: still the user's text, to save.
+        val other = saving.stored("A\nS").afterSave("A\nB", written = false)
+        assertEquals("A\nB", other.text)
+        assertTrue(other.changed)
+        // The save lands: in step.
+        assertFalse(saving.stored("A\nB").changed)
+    }
+
+    /**
+     * A large draft keeps the user's text across a recreation up to 100,000 characters: what it
+     * was compared with is then read from the settings again (both together halved the limit).
+     */
+    @Test
+    fun aLargeDraftKeepsItsTextAcrossARecreation() {
+        val big = "r".repeat(60_000)
+        val d = EditorDraft.loaded(big).typed(big + "\nnew")
+        val back = EditorDraft.restored(d.saveable())!!
+        assertEquals(big + "\nnew", back.text)
+        assertTrue("compared with nothing yet: the user's text counts as changed", back.changed)
+        val read = back.based(big)
+        assertTrue(read.changed)
+        assertNull("untouched: read from the settings again", EditorDraft.loaded(big).typed(big).saveable())
+        assertNull("over 100,000: read from the settings again", EditorDraft.loaded("r".repeat(100_001)).saveable())
+    }
+
+    /**
+     * An untouched large draft is read again after a recreation, not kept without its base:
+     * kept, it counted as changed and leaving saved it over a rule shared meanwhile.
+     */
+    @Test
+    fun anUntouchedLargeDraftTakesInAChangeAfterARecreation() {
+        val big = "r".repeat(60_000)
+        val shared = "$big\n@@||allowed.example^"
+        val back = EditorDraft.restored(EditorDraft.loaded(big).saveable())?.based(shared)?.stored(shared) ?: EditorDraft.loaded(shared)
+        assertEquals(shared, back.text)
+        assertFalse(back.changed)
+    }
+
+    /**
+     * Two saves on their way, the first written and the second failed: the editor knows the
+     * first is the stored text (it kept the one before both, and taking the text back to it
+     * read as saved while the first stayed stored).
+     */
+    @Test
+    fun aFailedSecondSaveKnowsTheFirstIsStored() {
+        val d = EditorDraft.loaded("A")
+            .typed("A\nB").saving()
+            .typed("A\nB\nC").saving()
+            .stored("A\nB")
+            .afterSave("A\nB", written = true)
+            .afterSave("A\nB\nC", written = false)
+        assertTrue(d.changed)
+        assertTrue("stored A\nB, not A", d.typed("A").changed)
+        assertFalse(d.typed("A\nB").changed)
     }
 }

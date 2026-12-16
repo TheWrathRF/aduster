@@ -178,6 +178,74 @@ internal fun dnsTableLoaded(result: String): Boolean =
     runCatching { Json.parseToJsonElement(result).jsonObject["ok"]?.jsonPrimitive?.content == "true" }.getOrDefault(false)
 
 /**
+ * The user's rules must be loaded into the DNS engine again: they differ from the ones it was
+ * last given ([loaded]; null: none yet). Compared with what the engine has, not with the settings
+ * read before: a write of this process (a pause, a start) hands back the settings with a rule the
+ * app saved meanwhile, and the reload that followed found the rules unchanged. Only once the
+ * tables are loaded ([initialized]): they are loaded with the rules.
+ */
+internal fun userRulesToLoad(initialized: Boolean, loaded: String?, now: String): Boolean = initialized && loaded != now
+
+/**
+ * A host check needs the filter tables only while the page filter runs ([proxyPort] > 0): without
+ * it the engine answers "no proxy" at once, and loading the tables into this process for that
+ * answer held their memory for nothing.
+ */
+internal fun hostCheckNeedsTables(proxyPort: Int): Boolean = proxyPort > 0
+
+/**
+ * Which DNS engine run is the current one. An exit is reported on the run's own thread; one of a
+ * run already replaced is not acted on (it tore down the run started after it).
+ */
+internal class EngineRuns {
+    @Volatile
+    private var current = 0L
+
+    /**
+     * Starts a run through [nativeStart], counted before it: the new run's thread can exit before
+     * the native start returns, and counted after, that exit read the old run and was dropped
+     * (a tunnel up with no DNS engine). An old run that exits on its own while the start stops it
+     * reads the new run: one rebuild more, never an exit missed.
+     */
+    fun start(nativeStart: () -> Boolean): Boolean {
+        current++
+        return nativeStart()
+    }
+
+    /** The current run, read where an exit is reported. */
+    fun now(): Long = current
+
+    fun isCurrent(run: Long): Boolean = run == current
+}
+
+/**
+ * The protection card's id ([primary] or [alternate]) and when it was first posted (boot clock, 0:
+ * none); see [AdusterVpnService]'s postCard. A post that Android refuses changes neither.
+ */
+internal class CardState(private val primary: Int, private val alternate: Int) {
+    var id = primary
+        private set
+    var bornAt = 0L
+        private set
+
+    /**
+     * Posts through [show] (`foreground`: the call must be `startForeground`): a new card when it
+     * is not [shown] or older than [renewAfter], else an update of the one shown. [cancel] takes
+     * an old card away.
+     */
+    fun post(shown: Boolean, now: Long, foreground: Boolean, renewAfter: Long, show: (id: Int, foreground: Boolean) -> Unit, cancel: (Int) -> Unit) {
+        val fresh = !shown || bornAt == 0L || now - bornAt >= renewAfter
+        val old = id
+        val next = if (shown && fresh) (if (old == primary) alternate else primary) else old
+        show(next, fresh || foreground)
+        // Only once Android took it: a refused post left the id on a card never posted.
+        id = next
+        if (next != old) cancel(old)
+        if (fresh) bornAt = now
+    }
+}
+
+/**
  * Runs in the :core process. Owns the TUN device and the Rust engine. Every task that reads or
  * changes the protection's state goes through [serially] (the [lifecycle] lock on the serial
  * dispatcher, which alone lets the next task run while one waits), and a command's end decides
@@ -358,9 +426,12 @@ class AdusterVpnService : VpnService() {
     private var tzOffset = Int.MIN_VALUE
     /** Boot-clock times of the recent tunnel rebuilds after a DNS engine exit (serial dispatcher only). */
     private val engineRebuilds = ArrayDeque<Long>()
-    /** The card's current id ([Notifications.ID_PROTECTION] or its alternate) and when it was first posted (boot clock, 0 = none). */
-    private var cardId = Notifications.ID_PROTECTION
-    private var cardBornAt = 0L
+    /** Which DNS engine run is the current one (an exit of a replaced run is ignored). */
+    private val engineRuns = EngineRuns()
+    /** The user's rules the DNS engine was last given (null: none yet; serial dispatcher only). */
+    private var loadedUserRules: String? = null
+    /** The card's current id ([Notifications.ID_PROTECTION] or its alternate) and when it was first posted. */
+    private val card = CardState(Notifications.ID_PROTECTION, Notifications.ID_PROTECTION_ALT)
 
     private val receiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
@@ -461,9 +532,10 @@ class AdusterVpnService : VpnService() {
                 withField(NativeCore.nativeCheckDomain(name), "running", "$running")
             }
         }
+        // Without the page filter the engine answers "no proxy" at once: no tables for that.
         override fun explainHost(host: String): String = runBlocking(serial) {
             lifecycle.withLock {
-                initialize()
+                if (hostCheckNeedsTables(proxyPort)) initialize()
                 withField(withField(NativeCore.nativeExplainHost(host), "running", "$running"), "https_state", "\"$httpsState\"")
             }
         }
@@ -514,8 +586,13 @@ class AdusterVpnService : VpnService() {
         }, RECEIVER_NOT_EXPORTED)
         // The DNS thread exited on its own (see NativeCore.onEngineExit).
         NativeCore.engineExitListener = {
+            // Read on the exiting thread: the run this exit belongs to (counted before its start,
+            // see [EngineRuns.start]).
+            val run = engineRuns.now()
             // The DNS thread died (TUN error): without it no app can resolve names. Rebuild.
             serially {
+                // A run started since (a reconfigure queued before this) is not torn down for it.
+                if (!engineRuns.isCurrent(run)) return@serially
                 if (!running) return@serially
                 // Revoked (the user, or another VPN took the slot): the engine ended because its
                 // tunnel did. onRevoke stops protection; a rebuild here would race it.
@@ -600,10 +677,15 @@ class AdusterVpnService : VpnService() {
             // A start on its way keeps its card too (ended here, the service went under it).
             ACTION_RENOTIFY -> {
                 if (staysSticky(running, startsQueued.get())) {
-                    showProtectionNotification()
                     // This command does not end itself: a stop or failed start after it ends the
                     // service by its id (theirs alone, older, would leave it started and sticky).
                     reposted = startId
+                    // In turn with starts and stops and off the main thread (a binder call, and a
+                    // post Android may refuse while the VPN is being revoked): a start on its way
+                    // posts its card first, and one that failed leaves nothing to put back.
+                    serially {
+                        if (running) showProtectionNotification() else withContext(Dispatchers.Main) { endStopped(startId) }
+                    }
                     return START_STICKY
                 }
                 endStopped(startId)
@@ -637,6 +719,7 @@ class AdusterVpnService : VpnService() {
                     // it): ask for consent again instead of crashing in a loop.
                     Log.w(TAG, "foreground start refused: $e")
                     Notifications.showRevoked(this)
+                    recordRefusedStart()
                     stopSelf(startId)
                     return START_NOT_STICKY
                 }
@@ -664,6 +747,23 @@ class AdusterVpnService : VpnService() {
             }
         }
         return START_STICKY
+    }
+
+    /**
+     * A start Android refused before it could run: when protection was on (the timeline's last
+     * entry is no stop), Home and Diagnostics say why it is off now, after a stop the timeline
+     * missed. Off the main thread (a binder call, file reads and synced writes), on a thread of
+     * its own: the service's end, right after, cancels its scopes.
+     */
+    private fun recordRefusedStart() {
+        Thread({
+            runCatching {
+                if (Timeline.read(this).lastOrNull()?.event == Timeline.STOPPED) return@runCatching
+                val reason = if (prepare(this) != null) "the VPN permission is missing" else "Android did not let it start"
+                Timeline.noteUnrecordedStop(this)
+                Timeline.add(this, Timeline.STOPPED, reason, code = "failure")
+            }
+        }, "timeline").start()
     }
 
     override fun onRevoke() {
@@ -737,9 +837,10 @@ class AdusterVpnService : VpnService() {
     private fun loadFilters(dns: Boolean, web: Boolean) {
         val store = FilterStore(this)
         if (dns) {
-            val r = NativeCore.nativeLoadFilters(store.dnsTable.path, settings.userRules)
+            val rules = settings.userRules
+            val r = NativeCore.nativeLoadFilters(store.dnsTable.path, rules)
             Log.i(TAG, "filters loaded: $r")
-            if (!dnsTableLoaded(r)) askRebuild("dns_rebuild_for", "DNS table not loaded")
+            if (dnsTableLoaded(r)) loadedUserRules = rules else askRebuild("dns_rebuild_for", "DNS table not loaded")
         }
         if (web && proxyPort > 0 && store.webTable.exists()) {
             Log.i(TAG, "web engine: " + NativeCore.nativeReloadWeb(store.webTable.path, store.resourcePaths(this)))
@@ -851,8 +952,18 @@ class AdusterVpnService : VpnService() {
         NativeCore.nativeInit(EngineConfig.json(this, settings, left))
     }
 
-    /** Posts the card for the current state (protected or paused); called only on state changes. */
-    private fun showProtectionNotification() = postCard(foreground = false)
+    /**
+     * Posts the card for the current state (protected or paused); called only on state changes.
+     * A post Android refuses (the VPN being revoked meanwhile) is logged: thrown, it ended this
+     * process, or stopped a start that was otherwise up.
+     */
+    private fun showProtectionNotification() {
+        try {
+            postCard(foreground = false)
+        } catch (e: RuntimeException) {
+            Log.w(TAG, "card not posted: $e")
+        }
+    }
 
     /**
      * Posts the card. Xiaomi's SystemUI folds the card out of sight (its status icon too) when an
@@ -867,21 +978,25 @@ class AdusterVpnService : VpnService() {
     @Synchronized
     private fun postCard(foreground: Boolean) {
         val nm = getSystemService(NotificationManager::class.java)
-        val card = Notifications.protection(this, pauseEnd())
-        val now = SystemClock.elapsedRealtime()
-        val shown = nm.activeNotifications.any { it.id == cardId }
-        val fresh = !shown || cardBornAt == 0L || now - cardBornAt >= CARD_RENEW_MS
-        val old = cardId
-        if (shown && fresh) cardId = if (old == Notifications.ID_PROTECTION) Notifications.ID_PROTECTION_ALT else Notifications.ID_PROTECTION
-        if (fresh || foreground) {
-            // The type exists from Android 14; before it the manifest's type applies.
-            if (Build.VERSION.SDK_INT >= 34) startForeground(cardId, card, ServiceInfo.FOREGROUND_SERVICE_TYPE_SYSTEM_EXEMPTED) else startForeground(cardId, card)
-        } else {
-            nm.notify(cardId, card)
-        }
-        // Android removes the old card when the id changes; this only makes sure.
-        if (cardId != old) nm.cancel(old)
-        if (fresh) cardBornAt = now
+        val notification = Notifications.protection(this, pauseEnd())
+        card.post(
+            shown = nm.activeNotifications.any { it.id == card.id },
+            now = SystemClock.elapsedRealtime(),
+            foreground = foreground,
+            renewAfter = CARD_RENEW_MS,
+            show = { id, viaForeground ->
+                if (!viaForeground) {
+                    nm.notify(id, notification)
+                } else if (Build.VERSION.SDK_INT >= 34) {
+                    // The type exists from Android 14; before it the manifest's type applies.
+                    startForeground(id, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_SYSTEM_EXEMPTED)
+                } else {
+                    startForeground(id, notification)
+                }
+            },
+            // Android removes the old card when the id changes; this only makes sure.
+            cancel = { nm.cancel(it) },
+        )
     }
 
     /**
@@ -892,8 +1007,8 @@ class AdusterVpnService : VpnService() {
      */
     @Synchronized
     private fun ensureProtectionNotification() {
-        val shown = getSystemService(NotificationManager::class.java).activeNotifications.any { it.id == cardId }
-        if (!shown || SystemClock.elapsedRealtime() - cardBornAt >= CARD_RENEW_MS) postCard(foreground = false)
+        val shown = getSystemService(NotificationManager::class.java).activeNotifications.any { it.id == card.id }
+        if (!shown || SystemClock.elapsedRealtime() - card.bornAt >= CARD_RENEW_MS) showProtectionNotification()
     }
 
     /**
@@ -991,20 +1106,8 @@ class AdusterVpnService : VpnService() {
         if (pausedUntil != 0L && pausedUntil != Long.MAX_VALUE && pauseOver()) resume(auto = true)
     }
 
-    /**
-     * Protection was on when the timeline was last written, but no stop was recorded: this
-     * process ended while protecting (an app update, a crash, the system). Android keeps how
-     * and when; that goes into the timeline, so a gap in protection is never unexplained.
-     */
-    private fun noteUnrecordedStop() {
-        // Exits of both processes come in one list, newest first: enough of them that a `:core`
-        // exit is found behind several of the UI process's.
-        val last = Timeline.read(this).lastOrNull() ?: return
-        if (last.event == Timeline.STOPPED) return
-        val exit = ProcessExits.recent(this, 32).firstOrNull { it.process.endsWith(":core") && it.time > last.time } ?: return
-        val code = if (exit.reason == "app updated") "app_updated" else if (exit.notable) "failure" else "process_ended"
-        Timeline.add(this, Timeline.STOPPED, "the filtering process ended (${exit.reason})", exit.time, code)
-    }
+    /** A stop of this process while protecting that the timeline does not have yet (see [Timeline.noteUnrecordedStop]). */
+    private fun noteUnrecordedStop() = Timeline.noteUnrecordedStop(this)
 
     /**
      * [reason] goes to the timeline; a stop nobody asked for is also announced ([notify]):
@@ -1137,7 +1240,6 @@ class AdusterVpnService : VpnService() {
     }
 
     private suspend fun reloadSettings() {
-        val old = settings
         settings = store.data.first()
         if (settings.pausedUntil != pausedUntil) {
             // A pause written by another process: anchored to the boot clock as it is read.
@@ -1153,8 +1255,9 @@ class AdusterVpnService : VpnService() {
         // List changes are compiled by a job in the main process, which then sends
         // FILTERS_CHANGED; compiling here (hundreds of thousands of lines) would hold this
         // process's memory and its command queue (Pause/Resume) for seconds. The user's rules
-        // are small and loaded with the table.
-        if (initialized && old.userRules != settings.userRules) loadFilters(dns = true, web = false)
+        // are small and loaded with the table: compared with the ones the engine has (see
+        // [userRulesToLoad]).
+        if (userRulesToLoad(initialized, loadedUserRules, settings.userRules)) loadFilters(dns = true, web = false)
         if (running) reconfigure()
     }
 
@@ -1221,7 +1324,7 @@ class AdusterVpnService : VpnService() {
 
     private fun startEngine(tun: ParcelFileDescriptor): Boolean {
         val fd = tun.detachFd()
-        if (NativeCore.nativeStart(fd)) return true
+        if (engineRuns.start { NativeCore.nativeStart(fd) }) return true
         ParcelFileDescriptor.adoptFd(fd).close()
         return false
     }

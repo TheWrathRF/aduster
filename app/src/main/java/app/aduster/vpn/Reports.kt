@@ -38,7 +38,7 @@ object Reports {
             values.clear()
             values.put(MediaStore.Downloads.IS_PENDING, 0)
             resolver.update(uri, values, null, null)
-            prune(ctx, name)
+            prune(ctx, runCatching { android.content.ContentUris.parseId(uri) }.getOrNull())
             name
         } catch (_: Exception) {
             // No half-written pending entry left behind.
@@ -48,14 +48,52 @@ object Reports {
     }
 
     /**
+     * The installed APK's SHA-256, worked out once per file (path, install time, size): an export
+     * read the whole APK (about 18 MB) every time. A hash that could not be read is not kept.
+     */
+    internal class ApkHash {
+        private var key: String? = null
+        private var sha = ""
+
+        @Synchronized
+        fun of(path: String, installed: Long, size: Long, compute: () -> String): String {
+            val k = "$path|$installed|$size"
+            if (k == key) return sha
+            return compute().also {
+                if (it.isNotEmpty()) {
+                    key = k
+                    sha = it
+                }
+            }
+        }
+    }
+
+    private val apkHash = ApkHash()
+
+    /**
+     * Of the [found] reports (name to MediaStore id), the names beyond the newest [keep]; the one
+     * just saved ([savedId]) stays under the name the system gave it: " (1)" when a report of the
+     * same second was there, and with a clock set back that one was kept instead.
+     */
+    internal fun prunable(found: Map<String, Long>, savedId: Long?, keep: Int = KEEP): List<String> =
+        beyondNewest(found.keys.toList(), keep, justSaved = found.entries.firstOrNull { it.value == savedId }?.key)
+
+    /**
      * Which APK wrote the report: its SHA-256 identifies the exact build, so a report is never
      * read against the wrong sources.
      */
     private fun build(ctx: Context): String {
         val pi = runCatching { ctx.packageManager.getPackageInfo(ctx.packageName, 0) }.getOrNull()
-        val sha = runCatching {
+        val apk = File(ctx.applicationInfo.sourceDir)
+        val sha = apkHash.of(apk.path, pi?.lastUpdateTime ?: 0, apk.length()) { sha256(apk) }
+        return "{\"version\":\"${pi?.versionName.orEmpty()}\",\"installed\":${pi?.lastUpdateTime ?: 0},\"apk_sha256\":\"$sha\"}"
+    }
+
+    /** [f]'s SHA-256 in hex, or "" when it cannot be read. */
+    private fun sha256(f: File): String =
+        runCatching {
             val md = MessageDigest.getInstance("SHA-256")
-            File(ctx.applicationInfo.sourceDir).inputStream().use { s ->
+            f.inputStream().use { s ->
                 val b = ByteArray(1 shl 16)
                 while (true) {
                     val n = s.read(b)
@@ -65,8 +103,6 @@ object Reports {
             }
             md.digest().joinToString("") { "%02x".format(it) }
         }.getOrDefault("")
-        return "{\"version\":\"${pi?.versionName.orEmpty()}\",\"installed\":${pi?.lastUpdateTime ?: 0},\"apk_sha256\":\"$sha\"}"
-    }
 
     /**
      * Deletes the reports this install saved (they name hosts that were visited); returns how
@@ -135,11 +171,11 @@ object Reports {
         return android.content.Intent.createChooser(send, "Share report")
     }
 
-    /** Deletes this install's reports beyond the newest [KEEP]. */
-    private fun prune(ctx: Context, justSaved: String? = null) {
+    /** Deletes this install's reports beyond the newest [KEEP]; the one saved as [savedId] stays. */
+    private fun prune(ctx: Context, savedId: Long?) {
         val resolver = ctx.contentResolver
         val found = saved(ctx)
-        for (name in beyondNewest(found.keys.toList(), justSaved = justSaved)) {
+        for (name in prunable(found, savedId)) {
             val id = found[name] ?: continue
             runCatching { resolver.delete(android.content.ContentUris.withAppendedId(MediaStore.Downloads.EXTERNAL_CONTENT_URI, id), null, null) }
         }

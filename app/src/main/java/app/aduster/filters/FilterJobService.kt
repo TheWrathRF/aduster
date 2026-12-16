@@ -21,6 +21,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import java.io.File
 import java.util.concurrent.ConcurrentHashMap
@@ -52,6 +53,7 @@ class FilterJobService : JobService() {
             } finally {
                 coroutineContext[Job]?.let { running.remove(id, it) }
                 jobFinished(params, retry)
+                FilterJobs.afterFinished(applicationContext, id)
             }
         }
         running[id] = job
@@ -217,10 +219,7 @@ object FilterJobs {
             rerun.merge(ID_NOW, force) { a, b -> a || b }
             return
         }
-        if (runningElsewhere(ctx, ID_NOW)) {
-            askAgain(ctx, ID_NOW, force)
-            return
-        }
+        if (leftForRunElsewhere(ctx, ID_NOW, force)) return
         ctx.getSharedPreferences(WAIT_PREFS, Context.MODE_PRIVATE).edit().remove("waiting_since").apply()
         val js = scheduler(ctx)
         // A pending forced check already covers an unforced one.
@@ -260,10 +259,7 @@ object FilterJobs {
             rerun.merge(ID_COMPILE, force) { a, b -> a || b }
             return
         }
-        if (runningElsewhere(ctx, ID_COMPILE)) {
-            askAgain(ctx, ID_COMPILE, force)
-            return
-        }
+        if (leftForRunElsewhere(ctx, ID_COMPILE, force)) return
         val shown = active[ID_COMPILE] == null
         if (shown) publish(ID_COMPILE, Progress(UpdatePhase.APPLYING_DNS))
         val js = scheduler(ctx)
@@ -283,39 +279,116 @@ object FilterJobs {
     private fun running(ctx: Context, id: Int): Boolean = id in executing
 
     /**
-     * The job [id] executes in the other process right now (`:core` asks for a compile exactly
-     * while the main process compiles, when it finds the list lock busy). Scheduling it
-     * again would stop it, and its native compile would go on outside any job; the request is
-     * left in a file instead ([askAgain]), which the running job reads before it ends.
+     * This process asks for jobs that run in the other one (`:core` asks for a compile exactly
+     * while the main process compiles, when it finds the list lock busy). Scheduling a job id
+     * while it executes would stop it, and its native compile would go on outside any job; the
+     * request is left in a file instead, which the running job takes ([leftForTheRun]).
      */
     // getPendingJobReason is Android 14+ (minSdk is 33); below it :core simply reschedules the job.
-    private fun runningElsewhere(ctx: Context, id: Int): Boolean =
-        android.os.Build.VERSION.SDK_INT >= 34 &&
-            android.app.Application.getProcessName() != ctx.packageName &&
-            scheduler(ctx).getPendingJobReason(id) == JobScheduler.PENDING_JOB_REASON_EXECUTING
+    private fun asksAcrossProcesses(ctx: Context): Boolean =
+        android.os.Build.VERSION.SDK_INT >= 34 && android.app.Application.getProcessName() != ctx.packageName
 
-    private fun againFile(ctx: Context, id: Int) = File(ctx.filesDir, "job-again-$id")
+    /** The scheduler reports job [id] as executing (in either process); below Android 14 it cannot say. */
+    private fun executingNow(ctx: Context, id: Int): Boolean =
+        android.os.Build.VERSION.SDK_INT >= 34 && scheduler(ctx).getPendingJobReason(id) == JobScheduler.PENDING_JOB_REASON_EXECUTING
 
-    /** A request for job [id] from another process while it runs ("1": forced). */
-    private fun askAgain(ctx: Context, id: Int, force: Boolean) {
-        val f = againFile(ctx, id)
-        runCatching { if (force || !f.exists()) f.writeText(if (force) "1" else "0") }
+    /** A request for [id] left for its run in the main process: true, the caller schedules nothing. */
+    private fun leftForRunElsewhere(ctx: Context, id: Int, force: Boolean): Boolean =
+        asksAcrossProcesses(ctx) && leftForTheRun(ctx.filesDir, id, force) { executingNow(ctx, id) }
+
+    private const val REQUEST = "job-again-"
+
+    /**
+     * A request for job [id] from the other process while it runs, left in [dir] as an empty file
+     * of its own whose name says whether it is forced: whole as soon as it can be seen (a reader
+     * taking it between creation and a write read a forced one as unforced), and a reader taking
+     * one never deletes another written meanwhile. The file, or null when it could not be made.
+     */
+    internal fun leaveRequest(dir: File, id: Int, force: Boolean): File? = runCatching {
+        File(dir, "$REQUEST$id-${if (force) 1 else 0}-${java.util.UUID.randomUUID()}").takeIf { it.createNewFile() }
+    }.getOrNull()
+
+    /**
+     * The requests left in [dir] for job [id], taken: whether one was forced (null: none). Each
+     * is claimed by a rename first, so two readers never both take it, and a request written
+     * meanwhile is a file of its own, left for the next look. The single file of an earlier
+     * version is taken too (forced by its text); a claim whose reader ended before it deleted it
+     * is removed.
+     */
+    internal fun takeRequests(dir: File, id: Int): Boolean? {
+        var asked: Boolean? = null
+        val mine = "$REQUEST$id"
+        for (f in dir.listFiles().orEmpty()) {
+            val name = f.name
+            if (name != mine && !name.startsWith("$mine-")) continue
+            if (name.contains(".taken-")) {
+                if (System.currentTimeMillis() - f.lastModified() > 60_000) f.delete()
+                continue
+            }
+            val claimed = File(dir, "$name.taken-${java.util.UUID.randomUUID()}")
+            if (!f.renameTo(claimed)) continue
+            val force = if (name == mine) runCatching { claimed.readText() == "1" }.getOrDefault(false) else name.startsWith("$mine-1-")
+            claimed.delete()
+            asked = asked == true || force
+        }
+        return asked
     }
 
-    /** Such a request, taken (null: none): whether it was forced. */
-    private fun takeAsked(ctx: Context, id: Int): Boolean? {
-        val f = againFile(ctx, id)
-        if (!f.exists()) return null
-        val force = runCatching { f.readText() == "1" }.getOrDefault(false)
-        f.delete()
-        return force
+    /**
+     * A request from the other process for job [id]: left in [dir] for the run that executes
+     * there ([runningThere]), true; false when none runs, and the caller schedules the job
+     * itself. The request is written before the question: the run looks for requests only once
+     * the scheduler no longer reports it ([requestsAfterFinish]), so whichever side comes last
+     * sees the other's step (asked first, a request written after the run's last look was lost).
+     */
+    internal fun leftForTheRun(dir: File, id: Int, force: Boolean, runningThere: () -> Boolean): Boolean {
+        val request = leaveRequest(dir, id, force) ?: return false
+        if (runningThere()) return true
+        request.delete()
+        return false
     }
+
+    /**
+     * After job [id]'s run called `jobFinished`: the requests the other process left while the
+     * scheduler still reported the run as executing ([executingThere]), taken once it no longer
+     * does (null: none, or a new run executes and takes them when it ends).
+     */
+    internal suspend fun requestsAfterFinish(executingThere: () -> Boolean, take: () -> Boolean?, looks: Int = 40, pauseMs: Long = 50): Boolean? {
+        repeat(looks) {
+            if (!executingThere()) return take()
+            kotlinx.coroutines.delay(pauseMs)
+        }
+        return null
+    }
+
+    /**
+     * The run [turn] of job [id] takes what was asked for while it ran: only the current run
+     * ([turns]) that was not stopped ([active]). A stopped run that ends in native code later
+     * took the requests of the run started after it, and its own run then ended.
+     */
+    internal fun takesRequests(turns: JobTurns, id: Int, turn: Long, active: Boolean): Boolean = active && turns.current(id, turn)
 
     /** What was asked for while job [id] ran, in this process or the other (null: nothing). */
     private fun askedAgain(ctx: Context, id: Int): Boolean? {
         val here = rerun.remove(id)
-        val there = takeAsked(ctx, id)
+        val there = takeRequests(ctx.filesDir, id)
         return if (here == null && there == null) null else here == true || there == true
+    }
+
+    /** Where [afterFinished] waits: past the end of the job's own service. */
+    private val late = CoroutineScope(SupervisorJob() + Dispatchers.IO + CoroutineExceptionHandler { _, e -> android.util.Log.e("Aduster", "list job follow-up failed", e) })
+
+    /**
+     * Job [id]'s run called `jobFinished`: a request the other process left while the scheduler
+     * still reported the run (see [leftForTheRun]) is acted on here. A new run of [id] in this
+     * process takes them itself.
+     */
+    internal fun afterFinished(ctx: Context, id: Int) {
+        if (android.os.Build.VERSION.SDK_INT < 34 || (id != ID_NOW && id != ID_COMPILE)) return
+        late.launch {
+            val force = requestsAfterFinish({ id in executing || executingNow(ctx, id) }, { takeRequests(ctx.filesDir, id) }) ?: return@launch
+            if (id == ID_COMPILE) compile(ctx, force) else runNow(ctx, force)
+        }
     }
 
     /**
@@ -422,8 +495,8 @@ object FilterJobs {
                     }
                 }
                 // Asked for again while this ran (here, or from :core): once more, with what
-                // was asked.
-                val again = askedAgain(ctx, id) ?: return retry
+                // was asked. Only the current run that was not stopped (see [takesRequests]).
+                val again = (if (takesRequests(executing, id, turn, kotlinx.coroutines.currentCoroutineContext().isActive)) askedAgain(ctx, id) else null) ?: return retry
                 force = again
             }
         } finally {

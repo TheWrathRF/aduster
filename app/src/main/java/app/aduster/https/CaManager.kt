@@ -80,28 +80,108 @@ object CaManager {
     fun rememberedTrust(remembered: Pair<String, Boolean>?, current: String?): Boolean? =
         remembered?.takeIf { current != null && it.first == current }?.second
 
-    /** The user asked for a new certificate: the old files go, a new pair is made. */
+    /**
+     * The user asked for a new certificate: a new pair replaces the old files. When it cannot be
+     * made the old files stay, so the screen still offers a new one (they were deleted first, and
+     * a failure left neither the certificate nor the button).
+     */
     @Synchronized
     fun recreate(ctx: Context): Ca? {
-        certFile(ctx).delete()
-        keyFile(ctx).delete()
-        cachedCert = null
+        val ca = generate(ctx) ?: return null
         alias = null
         lastTrusted = null
-        return generate(ctx)
+        return ca
     }
 
     private fun generate(ctx: Context): Ca? {
         val o = runCatching { Json.parseToJsonElement(NativeCore.nativeGenerateCa()).jsonObject }.getOrNull() ?: return null
         val cert = o["cert"]?.jsonPrimitive?.content ?: return null
         val key = o["key"]?.jsonPrimitive?.content ?: return null
+        // The key that wraps the stored pair (named in its file), or the first one.
+        val current = runCatching { aliasOf(keyFile(ctx).readBytes()).first }.getOrNull() ?: WRAP_ALIAS
+        if (!writePair(certFile(ctx), keyFile(ctx), cert, key, KeystoreWrap(current))) return null
+        cachedCert = null
+        return Ca(cert, key)
+    }
+
+    /** The key that encrypts the CA's private key on disk: an Android Keystore key, or a stand-in in tests. */
+    internal interface Wrap {
+        fun encrypt(plain: ByteArray): ByteArray
+        fun decrypt(blob: ByteArray): ByteArray
+        /** A new key under a name of its own; this one stays until [retire]. */
+        fun renewed(): Wrap
+        /** Deletes this key. */
+        fun retire()
+    }
+
+    /** The Keystore key [name]; the file it wraps names it (the first key, [WRAP_ALIAS], is named by none). */
+    private class KeystoreWrap(private val name: String) : Wrap {
+        override fun encrypt(plain: ByteArray) = withAlias(name, CaManager.encrypt(plain, name))
+        override fun decrypt(blob: ByteArray) = unwrap(blob)
+        override fun renewed(): Wrap = KeystoreWrap("$WRAP_ALIAS-${System.currentTimeMillis()}")
+        override fun retire() {
+            KeyStore.getInstance("AndroidKeyStore").apply { load(null) }.deleteEntry(name)
+        }
+    }
+
+    private val ALIAS_MAGIC = "ADW1".encodeToByteArray()
+
+    /**
+     * [blob] as stored for the Keystore key [name]: the first key's as it is (the files of
+     * earlier versions), another's after a header that names it.
+     */
+    internal fun withAlias(name: String, blob: ByteArray): ByteArray {
+        if (name == WRAP_ALIAS) return blob
+        val n = name.encodeToByteArray()
+        return ALIAS_MAGIC + byteArrayOf(n.size.toByte()) + n + blob
+    }
+
+    /** The key a stored blob names (null: the first key) and the encrypted bytes after the name. */
+    internal fun aliasOf(stored: ByteArray): Pair<String?, ByteArray> {
+        val m = ALIAS_MAGIC.size
+        if (stored.size > m + 1 && stored.copyOfRange(0, m).contentEquals(ALIAS_MAGIC)) {
+            val len = stored[m].toInt() and 0xFF
+            if (stored.size > m + 1 + len) {
+                val name = stored.copyOfRange(m + 1, m + 1 + len).decodeToString()
+                if (name.startsWith("$WRAP_ALIAS-")) return name to stored.copyOfRange(m + 1 + len, stored.size)
+            }
+        }
+        return null to stored
+    }
+
+    /** The private key from a stored blob, by the key it names. */
+    private fun unwrap(stored: ByteArray): ByteArray {
+        val (name, blob) = aliasOf(stored)
+        return decrypt(blob, name ?: WRAP_ALIAS)
+    }
+
+    /**
+     * Writes a new pair: [keyPem] encrypted by [wrap] (the key of the stored pair) into [keyFile],
+     * then [certPem] into [certFile], each replacing the old file whole. The encrypted key must
+     * decrypt again first. A key the Keystore cannot use (for good after a system update or a
+     * reset secure element, or for the moment) gives way to a new key under a new name, and is
+     * deleted only once the new pair is written: a failure leaves the old files and their key as
+     * they were (deleted first, a working certificate broke on a Keystore error for the moment).
+     * False when no key wraps.
+     */
+    internal fun writePair(certFile: File, keyFile: File, certPem: String, keyPem: String, wrap: Wrap): Boolean {
+        val plain = keyPem.encodeToByteArray()
+        fun sealedBy(w: Wrap): ByteArray? = runCatching { w.encrypt(plain).takeIf { w.decrypt(it).contentEquals(plain) } }.getOrNull()
+        var used = wrap
+        val blob = sealedBy(wrap) ?: run {
+            val next = runCatching { wrap.renewed() }.getOrNull() ?: return false
+            sealedBy(next)?.also { used = next } ?: run {
+                runCatching { next.retire() }
+                return false
+            }
+        }
         // Key first: a certificate is only ever on disk with its key next to it. Each file whole
         // or not at all; a kill between the two leaves a pair that does not match, which
         // [needsNew] sees.
-        writeWhole(keyFile(ctx), encrypt(key.encodeToByteArray()))
-        writeWhole(certFile(ctx), cert.encodeToByteArray())
-        cachedCert = null
-        return Ca(cert, key)
+        writeWhole(keyFile, blob)
+        writeWhole(certFile, certPem.encodeToByteArray())
+        if (used !== wrap) runCatching { wrap.retire() }
+        return true
     }
 
     /** [bytes] as [f]'s new content, through a synced temporary file renamed over it. */
@@ -118,7 +198,7 @@ object CaManager {
     fun load(ctx: Context): Ca? {
         if (!exists(ctx)) return null
         val cert = runCatching { certFile(ctx).readText() }.getOrNull() ?: return null
-        return runCatching { Ca(cert, decrypt(keyFile(ctx).readBytes()).decodeToString()) }.getOrNull()
+        return runCatching { Ca(cert, unwrap(keyFile(ctx).readBytes()).decodeToString()) }.getOrNull()
     }
 
     /** The public certificate (PEM), cached per file version (a new certificate is read again). */
@@ -274,12 +354,14 @@ object CaManager {
     fun fingerprintOf(der: ByteArray): String =
         java.security.MessageDigest.getInstance("SHA-256").digest(der).joinToString(":") { "%02X".format(it) }
 
-    private fun wrapKey(): SecretKey {
+    /** The Keystore key [name], made when [create] and it is not there yet. */
+    private fun wrapKey(name: String, create: Boolean): SecretKey {
         val ks = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
-        (ks.getKey(WRAP_ALIAS, null) as? SecretKey)?.let { return it }
+        (ks.getKey(name, null) as? SecretKey)?.let { return it }
+        if (!create) throw java.security.KeyStoreException("no key $name")
         val gen = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore")
         gen.init(
-            KeyGenParameterSpec.Builder(WRAP_ALIAS, KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT)
+            KeyGenParameterSpec.Builder(name, KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT)
                 .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
                 .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
                 .setKeySize(256)
@@ -288,15 +370,15 @@ object CaManager {
         return gen.generateKey()
     }
 
-    private fun encrypt(plain: ByteArray): ByteArray {
+    private fun encrypt(plain: ByteArray, name: String): ByteArray {
         val c = Cipher.getInstance("AES/GCM/NoPadding")
-        c.init(Cipher.ENCRYPT_MODE, wrapKey())
+        c.init(Cipher.ENCRYPT_MODE, wrapKey(name, create = true))
         return c.iv + c.doFinal(plain)
     }
 
-    private fun decrypt(blob: ByteArray): ByteArray {
+    private fun decrypt(blob: ByteArray, name: String): ByteArray {
         val c = Cipher.getInstance("AES/GCM/NoPadding")
-        c.init(Cipher.DECRYPT_MODE, wrapKey(), GCMParameterSpec(128, blob.copyOfRange(0, 12)))
+        c.init(Cipher.DECRYPT_MODE, wrapKey(name, create = false), GCMParameterSpec(128, blob.copyOfRange(0, 12)))
         return c.doFinal(blob, 12, blob.size - 12)
     }
 }

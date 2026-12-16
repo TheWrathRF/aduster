@@ -23,6 +23,9 @@ internal class Redraws {
             waiting.set(false)
             try {
                 draw()
+            } catch (e: Exception) {
+                // Thrown on this thread it reaches the default handler, which ends the process.
+                runCatching { android.util.Log.w("Aduster", "widget not drawn: $e") }
             } finally {
                 finish()
             }

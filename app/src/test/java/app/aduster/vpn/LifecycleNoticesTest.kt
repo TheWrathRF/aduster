@@ -58,16 +58,26 @@ class LifecycleNoticesTest {
                     askConsent = { events += "consent" },
                     failed = { e, refused -> events += "failed ${e.javaClass.simpleName}${if (refused) " refused" else ""}" },
                     finish = { events += "finish" },
+                    record = { refused -> events += "timeline ${if (refused) "refused" else "no consent"}" },
                 )
             }
-            assertEquals(broken, listOf("failed ${if (broken == "start") "SecurityException refused" else "IOException"}", "finish"), events)
+            val expected = if (broken == "start") listOf("failed SecurityException refused", "timeline refused", "finish") else listOf("failed IOException", "finish")
+            assertEquals(broken, expected, events)
         }
         // Nothing to restore: nothing started, one finish.
         val quiet = mutableListOf<String>()
         kotlinx.coroutines.runBlocking {
-            restoreAfterBoot({ false }, { true }, { quiet += "start" }, { quiet += "consent" }, { _, _ -> quiet += "failed" }, { quiet += "finish" })
+            restoreAfterBoot({ false }, { true }, { quiet += "start" }, { quiet += "consent" }, { _, _ -> quiet += "failed" }, { quiet += "finish" }, { quiet += "timeline" })
         }
         assertEquals(listOf("finish"), quiet)
+        // No consent: asked for, and the timeline says why protection stayed off.
+        val asked = mutableListOf<String>()
+        kotlinx.coroutines.runBlocking {
+            restoreAfterBoot({ true }, { false }, { asked += "start" }, { asked += "consent" }, { _, _ -> asked += "failed" }, { asked += "finish" }) { refused ->
+                asked += "timeline ${if (refused) "refused" else "no consent"}"
+            }
+        }
+        assertEquals(listOf("consent", "timeline no consent", "finish"), asked)
     }
 
     /**
@@ -80,5 +90,16 @@ class LifecycleNoticesTest {
         assertEquals("monitor says off", false, privateDnsStrictOf(false) { true })
         assertEquals("no monitor: the system's answer", true, privateDnsStrictOf(null) { true })
         assertEquals(false, privateDnsStrictOf(null) { false })
+    }
+
+    /**
+     * Offline, a running monitor follows no network: Diagnostics and reports read the system's
+     * setting then, not the last network's (or the "off" of a monitor that started offline).
+     */
+    @Test
+    fun strictPrivateDnsIsReadFromTheSystemWhileOffline() {
+        assertEquals(true, privateDnsStrictOf(monitoredStrict(hasNetwork = false, linkStrict = false)) { true })
+        assertEquals(false, privateDnsStrictOf(monitoredStrict(hasNetwork = false, linkStrict = true)) { false })
+        assertEquals(true, privateDnsStrictOf(monitoredStrict(hasNetwork = true, linkStrict = true)) { false })
     }
 }

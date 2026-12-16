@@ -28,7 +28,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.Saver
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
@@ -71,6 +71,7 @@ import app.aduster.ui.theme.Palette
 import app.aduster.ui.theme.Type
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 /** The Syntax card: a rule and what it does. */
@@ -98,12 +99,93 @@ internal fun gutterDigits(lines: Int): Int = maxOf(2, lines.toString().length)
 /** Placeholder shown inside an empty rules editor; syntax help stays once in the card below. */
 internal fun rulesEditorPlaceholder(text: String): String? = if (text.isEmpty()) "One rule per line" else null
 
+
 /**
- * An editor's text across a recreation, up to 100,000 characters: a bigger saved state would
- * crash the app when it goes to the background (Android's transaction limit); a bigger text is
- * read from the settings again (saved there when the app was left).
+ * An editor's [text] and the stored text it was last in step with ([base], as [toSave] writes
+ * it; null while it is read again after a recreation), and a save of it on its way ([pending]).
+ * Leaving the screen saves only what the user changed ([changed]); a change stored elsewhere
+ * meanwhile (Share to Aduster, a Log row's Allow) is taken into the editor while the user has
+ * changed nothing and no save is on its way, so it is never saved over. [trimStart]: the text is
+ * saved trimmed at both ends (the never-decrypt list), else at its end (My rules).
  */
-internal val EditorTextSaver = Saver<String?, String>(save = { it?.takeIf { t -> t.length <= 100_000 } }, restore = { it })
+internal data class EditorDraft(val text: String, val base: String?, val trimStart: Boolean = false, val pending: String? = null) {
+    private fun norm(t: String) = if (trimStart) t.trim() else t.trimEnd()
+
+    /** What a save writes. */
+    val toSave: String get() = norm(text)
+
+    /** The user's text differs from the stored one and from a save on its way. */
+    val changed: Boolean get() = toSave != (pending ?: base)
+
+    fun typed(t: String): EditorDraft = copy(text = t)
+
+    /**
+     * The stored text is now [now]: a save on its way landed; taken into the editor while the
+     * user has changed nothing and nothing is being saved; the user's own text stays (leaving
+     * saves it). Read while a save is on its way (an older save landed, a recreation, another
+     * change) it is only noted as the stored text: the text stays, and a failed save then
+     * compares with what is really stored.
+     */
+    fun stored(now: String): EditorDraft {
+        val n = norm(now)
+        return when {
+            n == pending -> copy(base = n, pending = null)
+            n == base -> this
+            n == toSave -> copy(base = n)
+            pending != null -> copy(base = n)
+            !changed -> copy(text = now, base = n)
+            else -> this
+        }
+    }
+
+    /**
+     * A save of [toSave] starts: leaving right after (the app's stop, then the screen's end)
+     * does not save the same text twice.
+     */
+    fun saving(): EditorDraft = copy(pending = toSave)
+
+    /**
+     * A save of [want] ended: written, it is the stored text; failed ([written] false), the
+     * user's text counts as changed again and is not replaced. Only while that save is the one
+     * on its way: a newer save took over.
+     */
+    fun afterSave(want: String, written: Boolean): EditorDraft = when {
+        pending != want -> this
+        written -> copy(base = want, pending = null)
+        else -> copy(pending = null)
+    }
+
+    /** The stored text read again after a recreation that could not keep [base]. */
+    fun based(stored: String): EditorDraft = if (base == null) copy(base = norm(stored)) else this
+
+    /**
+     * For a recreation (a bigger saved state would crash the app when it goes to the background,
+     * Android's transaction limit): text and base up to 100,000 characters together; above that
+     * the user's text alone up to 100,000 when it has changes ([based] reads the stored text
+     * again; an untouched one kept that way counted as changed and was saved over a change
+     * stored meanwhile); null otherwise, and the text is read from the settings again (saved
+     * there when the app was left). A save on its way is not kept: the stored text read after it
+     * decides.
+     */
+    fun saveable(): List<String>? = when {
+        base != null && text.length + base.length <= 100_000 -> listOf(text, base, trimStart.toString())
+        (changed || pending != null) && text.length <= 100_000 -> listOf(text, trimStart.toString())
+        else -> null
+    }
+
+    companion object {
+        fun loaded(stored: String, trimStart: Boolean = false) = EditorDraft(stored, null, trimStart).let { it.copy(base = it.norm(stored)) }
+
+        fun restored(saved: List<String>?): EditorDraft? = when (saved?.size) {
+            3 -> EditorDraft(saved[0], saved[1], saved[2] == "true")
+            2 -> EditorDraft(saved[0], null, saved[1] == "true")
+            else -> null
+        }
+    }
+}
+
+/** [EditorDraft] across a recreation (rotation, theme, the UI process restored); see [EditorDraft.saveable]. */
+internal val EditorDraftSaver = Saver<EditorDraft?, List<String>>(save = { it?.saveable() }, restore = { EditorDraft.restored(it) })
 
 @Composable
 fun RulesScreen(vm: MainViewModel, onBack: () -> Unit) {
@@ -113,11 +195,28 @@ fun RulesScreen(vm: MainViewModel, onBack: () -> Unit) {
     // Null until the stored rules are read: editing must never start from placeholder settings,
     // or saving would replace the user's rules with an empty list.
     // Kept across a recreation (rotation, theme, the UI process restored).
-    var edited by rememberSaveable(stateSaver = EditorTextSaver) { mutableStateOf<String?>(null) }
-    LaunchedEffect(Unit) { if (edited == null) edited = vm.storedSettings().userRules }
-    val text = edited.orEmpty()
+    var draft by rememberSaveable(stateSaver = EditorDraftSaver) { mutableStateOf<EditorDraft?>(null) }
+    LaunchedEffect(Unit) {
+        val stored = vm.storedSettings().userRules
+        draft = draft?.based(stored) ?: EditorDraft.loaded(stored)
+    }
+    // A rule stored elsewhere while this screen is open (Share to Aduster, a Log row's Allow) is
+    // taken in while the user has typed nothing: leaving must not save the old text over it.
+    val read by vm.settingsRead.collectAsStateWithLifecycle()
+    LaunchedEffect(s.userRules, read, draft == null) { if (read) draft = draft?.stored(s.userRules) }
+    val text = draft?.text.orEmpty()
     var analysis by remember { mutableStateOf(UserRules.Analysis(emptyMap(), emptyList())) }
-    val dirty = edited != null && text.trimEnd() != s.userRules
+    val dirty = draft?.changed == true
+    val scope = rememberCoroutineScope()
+
+    /** Saves what the user changed, once; a failed write leaves it changed (see [EditorDraft.afterSave]). */
+    fun save(toast: String? = null) {
+        val d = draft?.takeIf { it.changed } ?: return
+        val want = d.toSave
+        draft = d.saving()
+        val write = vm.saveUserRules(want, saved = toast)
+        scope.launch { draft = draft?.afterSave(want, write.await()) }
+    }
     var layout by remember { mutableStateOf<TextLayoutResult?>(null) }
     val measurer = rememberTextMeasurer()
     val density = LocalDensity.current
@@ -136,19 +235,15 @@ fun RulesScreen(vm: MainViewModel, onBack: () -> Unit) {
     // Leaving the screen (back gesture, back button) keeps the edits: they are saved, not lost.
     // A rotation or theme change recreates the screen and must not save half-typed rules.
     val activity = ctx as? android.app.Activity
-    val latestText by rememberUpdatedState(text)
-    val latestDirty by rememberUpdatedState(dirty)
     DisposableEffect(Unit) {
         onDispose {
-            if (latestDirty && activity?.isChangingConfigurations != true) {
-                vm.saveUserRules(latestText.trimEnd(), saved = "Rules saved")
-            }
+            if (activity?.isChangingConfigurations != true) save("Rules saved")
         }
     }
     // Leaving the app (Home, switching to a browser) saves too: the rules apply at once, and an
-    // ended UI process loses nothing.
+    // ended UI process loses nothing. The screen's end right after finds nothing left to save.
     LifecycleEventEffect(Lifecycle.Event.ON_STOP) {
-        if (latestDirty && activity?.isChangingConfigurations != true) vm.saveUserRules(latestText.trimEnd())
+        if (activity?.isChangingConfigurations != true) save()
     }
 
     val errorLines = analysis.errors.map { it.first }.toSet()
@@ -157,7 +252,7 @@ fun RulesScreen(vm: MainViewModel, onBack: () -> Unit) {
     Column(Modifier.fillMaxSize().imePadding()) {
         BackBar("My rules", onBack) {
             TextAction(if (dirty) "Save" else "Saved", color = if (dirty) p.accent else p.muted) {
-                if (dirty) vm.saveUserRules(text.trimEnd())
+                save()
             }
         }
         Column(Modifier.weight(1f).verticalScroll(rememberScrollState())) {
@@ -201,7 +296,7 @@ fun RulesScreen(vm: MainViewModel, onBack: () -> Unit) {
                 Spacer(Modifier.width(GUTTER_PAD * 2 + with(density) { numberWidth.toDp() }))
                 BasicTextField(
                     value = text,
-                    onValueChange = { if (edited != null) edited = it },
+                    onValueChange = { v -> draft = draft?.typed(v) },
                     textStyle = Type.mono.copy(color = p.text),
                     cursorBrush = SolidColor(p.accent),
                     visualTransformation = highlight,
@@ -240,7 +335,7 @@ fun RulesScreen(vm: MainViewModel, onBack: () -> Unit) {
         }
         AnimatedVisibility(visible = dirty, enter = fadeIn(tween(Motion.MEDIUM)), exit = fadeOut(tween(Motion.SHORT))) {
             PillButton("Save rules", Modifier.fillMaxWidth().padding(Gutter), filled = true) {
-                vm.saveUserRules(text.trimEnd())
+                save()
             }
         }
     }

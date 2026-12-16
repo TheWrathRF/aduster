@@ -28,6 +28,10 @@ class ListDownloadLimitsTest {
     /** Paths and their bodies; a body starting with "->" redirects there. */
     private val pages = java.util.concurrent.ConcurrentHashMap<String, String>()
 
+    /** The app's own guards, put back after each test (a later test class must not run without them). */
+    private val appRefuse = FilterUpdater.refuse
+    private val appOwnNetworks = FilterUpdater.ownNetworks
+
     @Before
     fun up() {
         // The local test server is a local address: every test here sets what it refuses itself.
@@ -63,8 +67,8 @@ class ListDownloadLimitsTest {
     fun down() {
         server.stop(0)
         tmp.deleteRecursively()
-        FilterUpdater.refuse = { null }
-        FilterUpdater.ownNetworks = { emptyList() }
+        FilterUpdater.refuse = appRefuse
+        FilterUpdater.ownNetworks = appOwnNetworks
     }
 
     /**
@@ -268,5 +272,84 @@ class ListDownloadLimitsTest {
         asked.clear()
         assertTrue(FilterUpdater.checkAll(store, listOf(direct), FilterUpdater.Check.ALL).single().fetch is FilterUpdater.Fetch.Failed)
         assertTrue(asked.isEmpty())
+    }
+
+    /**
+     * Parts kept from an earlier download (a check that failed or held a part back keeps its
+     * stored copy) count toward the parts' total, which then holds on disk: two kept parts and a
+     * new one stayed at 1.5 times the limit. The working kept copies stay; the new part goes.
+     */
+    @Test
+    fun keptPartsCountTowardTheTotal() {
+        val body = (1..200).joinToString("\n") { "||ad$it.example^" } + "\n"
+        val dir = File(tmp, "l.inc").apply { mkdirs() }
+        File(dir, "p0.txt").writeText(body)
+        File(dir, "p1.txt").writeText(body)
+        // p0 and p1 cannot be fetched now (not served); p2 is new.
+        pages["/p2.txt"] = body
+        val raw = File(tmp, "l.txt").apply { writeText("! Title: l\n" + (0 until 3).joinToString("") { "!#include p$it.txt\n" }) }
+        val cap = body.length * 2L + 10
+        val prev = mapOf("p0.txt" to PartMeta(), "p1.txt" to PartMeta())
+        val inc = runBlocking {
+            FilterUpdater.fetchParts(FilterUpdater.scanFile(raw).includes, dir, "$base/l.txt", prev, FilterUpdater.Limits(total = 1, perHost = 1), System.currentTimeMillis(), includeBytes = cap)
+        }
+        assertNotNull(inc.error)
+        val stored = dir.listFiles()!!.filter { !it.name.contains(".part") }.sumOf { it.length() }
+        assertTrue("stored $stored, limit $cap", stored <= cap)
+        assertTrue("the kept copies stay: ${inc.parts.keys}", "p0.txt" in inc.parts && "p1.txt" in inc.parts)
+        assertFalse("p2.txt" in inc.parts)
+        assertFalse("nothing on disk changed", inc.changed)
+    }
+
+    /**
+     * A download held back (or refused) gives back the room it took while it streamed: counted
+     * once more beside the kept copy, it ended the parts early, skipped the next level and read
+     * as "larger than 128 MiB" instead of the hold-back.
+     */
+    @Test
+    fun aHeldBackPartGivesBackItsRoom() {
+        val full = "!#include sub.txt\n" + (1..2_000).joinToString("\n") { "||ad$it.example^" } + "\n"
+        val dir = File(tmp, "l.inc").apply { mkdirs() }
+        File(dir, "p0.txt").writeText(full)
+        pages["/p0.txt"] = "!#include sub.txt\n" + (1..800).joinToString("\n") { "||ad$it.example^" } + "\n"
+        pages["/sub.txt"] = "||sub.example^\n"
+        val raw = File(tmp, "l.txt").apply { writeText("! Title: l\n!#include p0.txt\n") }
+        val inc = runBlocking {
+            FilterUpdater.fetchParts(FilterUpdater.scanFile(raw).includes, dir, "$base/l.txt", mapOf("p0.txt" to PartMeta()), FilterUpdater.Limits(), System.currentTimeMillis(), includeBytes = full.length + 6_000L)
+        }
+        assertTrue("${inc.error}", inc.error?.contains("shrank") == true)
+        assertTrue("the next level is read: ${inc.parts.keys}", "sub.txt" in inc.parts)
+        assertEquals(full, File(dir, "p0.txt").readText())
+    }
+
+    /** Up to 5 redirects are followed; a sixth fails the list for good, without asking the sixth target. */
+    @Test
+    fun aListFollowsAtMostFiveRedirects() {
+        (0 until 6).forEach { pages["/r$it.txt"] = "->/r${it + 1}.txt" }
+        pages["/r6.txt"] = "! Title: r\n||ads.test^\n"
+        val store = FilterStore(tmp)
+        val five = FilterList("custom-00000011", "Five", "$base/r1.txt", false, Group.CUSTOM, true, "")
+        assertTrue(FilterUpdater.checkAll(store, listOf(five), FilterUpdater.Check.ALL).single().fetch is FilterUpdater.Fetch.Updated)
+        asked.clear()
+        val six = FilterList("custom-00000012", "Six", "$base/r0.txt", false, Group.CUSTOM, true, "")
+        val r = FilterUpdater.checkAll(store, listOf(six), FilterUpdater.Check.ALL).single().fetch
+        assertTrue("$r", r is FilterUpdater.Fetch.Failed && FilterUpdater.permanentFailure(r.reason))
+        assertFalse("/r6.txt" in asked)
+    }
+
+    /** Parts are pulled in three levels deep at most, and a part that includes an earlier one is not asked again. */
+    @Test
+    fun partsNestThreeLevelsAtMost() {
+        pages["/a1.txt"] = "!#include a2.txt\n||a1.test^\n"
+        pages["/a2.txt"] = "!#include a3.txt\n||a2.test^\n"
+        pages["/a3.txt"] = "!#include a4.txt\n!#include a1.txt\n||a3.test^\n"
+        pages["/a4.txt"] = "||a4.test^\n"
+        val raw = File(tmp, "l.txt").apply { writeText("! Title: l\n!#include a1.txt\n") }
+        val inc = runBlocking {
+            FilterUpdater.fetchParts(FilterUpdater.scanFile(raw).includes, File(tmp, "l.inc"), "$base/l.txt", emptyMap(), FilterUpdater.Limits(), System.currentTimeMillis())
+        }
+        assertEquals(setOf("a1.txt", "a2.txt", "a3.txt"), inc.parts.keys)
+        assertFalse("/a4.txt" in asked)
+        assertEquals("each part once", 1, asked.count { it == "/a1.txt" })
     }
 }

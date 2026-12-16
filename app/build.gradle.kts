@@ -193,12 +193,19 @@ abstract class FetchFilterSnapshot : DefaultTask() {
                     // Timeouts: Java's defaults are infinite, so a stalled host would hang the build.
                     val conn = URI(url).toURL().openConnection().apply { connectTimeout = 15_000; readTimeout = 60_000 }
                     conn.getInputStream().use { input -> tmp.outputStream().use { input.copyTo(it) } }
+                    // An empty answer or a web page (a captive portal, an error page served as 200)
+                    // is no list: kept as one, or dropped without a word on a first build, the APK
+                    // shipped without it.
+                    check(tmp.length() > 0) { "empty download" }
+                    val head = tmp.inputStream().use { it.readNBytes(512) }.decodeToString().trimStart('\uFEFF', ' ', '\t', '\r', '\n')
+                    check(!head.startsWith("<")) { "a web page, not a filter list" }
                     // `File.renameTo` cannot replace an existing file on Windows and fails silently,
                     // which would leave the snapshot unrefreshed there.
-                    if (tmp.length() > 0) Files.move(tmp.toPath(), f.toPath(), StandardCopyOption.REPLACE_EXISTING) else tmp.delete()
+                    Files.move(tmp.toPath(), f.toPath(), StandardCopyOption.REPLACE_EXISTING)
                 } catch (e: Exception) {
                     tmp.delete()
-                    if (!f.exists()) throw e
+                    // An empty copy from an earlier build is no copy to keep.
+                    if (!f.exists() || f.length() == 0L) throw e
                     logger.warn("Could not refresh $id ($e); keeping the copy (${(System.currentTimeMillis() - f.lastModified()) / 86_400_000} days old)")
                 }
             }

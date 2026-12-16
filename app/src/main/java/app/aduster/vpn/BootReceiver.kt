@@ -29,7 +29,9 @@ internal fun bootAction(enabled: Boolean, consented: Boolean): BootAction = when
  * (see [bootAction]), and whatever goes wrong ([failed]: a settings read that fails, a start
  * Android refuses to make from the background) is reported, never thrown: the coroutine has no
  * one to catch it. `refused` is true only for a refused start: protection was on and is now off,
- * which the user is told. [finish] always runs.
+ * which the user is told. [record] writes such a stop into the timeline (`refused`: Android
+ * refused the start; false: the VPN consent is missing), so Diagnostics can say why protection
+ * is off. [finish] always runs.
  */
 internal suspend fun restoreAfterBoot(
     enabled: suspend () -> Boolean,
@@ -38,6 +40,7 @@ internal suspend fun restoreAfterBoot(
     askConsent: () -> Unit,
     failed: (e: Exception, refused: Boolean) -> Unit,
     finish: () -> Unit,
+    record: (refused: Boolean) -> Unit = {},
 ) {
     var starting = false
     try {
@@ -46,13 +49,17 @@ internal suspend fun restoreAfterBoot(
                 starting = true
                 start()
             }
-            BootAction.ASK_CONSENT -> askConsent()
+            BootAction.ASK_CONSENT -> {
+                askConsent()
+                record(false)
+            }
             BootAction.NONE -> {}
         }
     } catch (e: kotlinx.coroutines.CancellationException) {
         throw e
     } catch (e: Exception) {
         failed(e, starting)
+        if (starting) record(true)
     } finally {
         finish()
     }
@@ -85,6 +92,12 @@ class BootReceiver : BroadcastReceiver() {
                     }
                 },
                 finish = { pending.finish() },
+                // Home and Diagnostics say why protection is off (the stop before it first, if
+                // the process ended while protecting).
+                record = { refused ->
+                    Timeline.noteUnrecordedStop(context)
+                    Timeline.add(context, Timeline.STOPPED, if (refused) "Android did not let it start $from" else "the VPN permission is missing", code = "failure")
+                },
             )
         }
     }

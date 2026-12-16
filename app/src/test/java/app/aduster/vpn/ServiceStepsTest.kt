@@ -182,4 +182,77 @@ class ServiceStepsTest {
         assertEquals(0L, realignedPauseEnd(pausedUntil = 9_000, deadlineBoot = 1_000, nowWall = 5_000, nowBoot = 1_000))
         assertEquals(0L, realignedPauseEnd(pausedUntil = 9_000, deadlineBoot = 1_000, nowWall = 5_000, nowBoot = 2_000))
     }
+
+    /**
+     * A rule the app saved while this process wrote the settings itself (a pause, a start) is
+     * loaded: that write hands back the new rule, and the reload after it compared the settings
+     * with themselves and loaded nothing until the next start.
+     */
+    @Test
+    fun aRuleSavedDuringAPauseIsLoaded() {
+        assertTrue("the engine has the old rules", userRulesToLoad(initialized = true, loaded = "||a.example^", now = "||a.example^\n||b.example^"))
+        assertFalse(userRulesToLoad(initialized = true, loaded = "||a.example^\n||b.example^", now = "||a.example^\n||b.example^"))
+        assertFalse("loaded with the tables", userRulesToLoad(initialized = false, loaded = null, now = "||a.example^"))
+        assertTrue("never loaded", userRulesToLoad(initialized = true, loaded = null, now = ""))
+    }
+
+    /**
+     * An exit of a run that was already replaced does not rebuild the tunnel under the new run;
+     * the exit of the run being started does, also when it comes before the native start returns
+     * (counted after it, that exit read the old run and the tunnel stayed up with no DNS engine).
+     */
+    @Test
+    fun anExitOfAReplacedRunIsNotActedOn() {
+        val runs = EngineRuns()
+        assertTrue(runs.start { true })
+        val first = runs.now() // run 1 exits; its rebuild waits behind a reconfigure
+        assertTrue(runs.start { true }) // that reconfigure started run 2
+        assertFalse(runs.isCurrent(first))
+        assertTrue(runs.isCurrent(runs.now()))
+        // Run 3 exits on its own thread before the native start has returned.
+        var exited = -1L
+        assertTrue(runs.start { exited = runs.now(); true })
+        assertTrue("the new run's own exit is acted on", runs.isCurrent(exited))
+        // A start that failed: an exit read before it is no longer current either.
+        val before = runs.now()
+        assertFalse(runs.start { false })
+        assertFalse(runs.isCurrent(before))
+    }
+
+    /** A site check without the page filter answers without the filter tables. */
+    @Test
+    fun aHostCheckWithoutThePageFilterLoadsNoTables() {
+        assertFalse(hostCheckNeedsTables(0))
+        assertTrue(hostCheckNeedsTables(8443))
+    }
+
+    /**
+     * A card post Android refuses (a foreground start while the VPN is being revoked) keeps the
+     * card's id and age: the id flipped first, and the next look found no card under it.
+     */
+    @Test
+    fun aRefusedCardPostChangesNothing() {
+        val card = CardState(1, 2)
+        val shown = mutableListOf<Pair<Int, Boolean>>()
+        val cancelled = mutableListOf<Int>()
+        card.post(shown = false, now = 100, foreground = true, renewAfter = 1_000, show = { id, fg -> shown += id to fg }, cancel = { cancelled += it })
+        assertEquals(listOf(1 to true), shown)
+        assertEquals(100L, card.bornAt)
+        // Young and shown: updated in place.
+        card.post(shown = true, now = 200, foreground = false, renewAfter = 1_000, show = { id, fg -> shown += id to fg }, cancel = { cancelled += it })
+        assertEquals(1 to false, shown.last())
+        // Old: a new card under the other id, refused.
+        val refused = runCatching {
+            card.post(shown = true, now = 5_000, foreground = false, renewAfter = 1_000, show = { _, _ -> throw SecurityException("not allowed") }, cancel = { cancelled += it })
+        }
+        assertTrue(refused.isFailure)
+        assertEquals("id kept", 1, card.id)
+        assertEquals("age kept", 100L, card.bornAt)
+        assertEquals(emptyList<Int>(), cancelled)
+        // The next post renews it.
+        card.post(shown = true, now = 5_001, foreground = false, renewAfter = 1_000, show = { id, fg -> shown += id to fg }, cancel = { cancelled += it })
+        assertEquals(2 to true, shown.last())
+        assertEquals(listOf(1), cancelled)
+        assertEquals(5_001L, card.bornAt)
+    }
 }

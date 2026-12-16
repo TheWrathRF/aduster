@@ -13,9 +13,17 @@ import java.nio.file.Files
 /** List downloads against a local HTTP server, no Android runtime needed. */
 class FilterUpdaterTest {
     /** These tests serve lists from this computer, which the app refuses as a local address. */
+    /** The app's own refusal, put back after each test: a later test class must not run without it. */
+    private val appRefuse = FilterUpdater.refuse
+
     @org.junit.Before
     fun allowTheLocalServer() {
         FilterUpdater.refuse = { null }
+    }
+
+    @org.junit.After
+    fun putTheRefusalBack() {
+        FilterUpdater.refuse = appRefuse
     }
 
     /**

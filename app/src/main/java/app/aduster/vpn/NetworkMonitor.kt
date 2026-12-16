@@ -7,7 +7,7 @@ import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.NetworkRequest
 import android.os.Handler
-import android.os.Looper
+import android.os.HandlerThread
 import app.aduster.core.NativeCore
 import java.net.Inet4Address
 import java.net.Inet6Address
@@ -15,9 +15,9 @@ import java.net.InetAddress
 
 /**
  * What a monitor tells the engine about the network: each change once, and nothing after [stop].
- * A callback the system posted to the main thread before the monitor was unregistered still runs
- * afterwards: a late loss from a stopped monitor wiped the network the next monitor had just
- * given, and that one does not repeat it.
+ * A callback the system posted to the monitor's thread before the monitor was unregistered still
+ * runs afterwards: a late loss from a stopped monitor wiped the network the next monitor had
+ * just given, and that one does not repeat it.
  */
 internal class NetworkFeed(private val send: (dns: String, v4: Boolean, v6: Boolean, handle: Long, domains: String, label: String) -> Unit) {
     private var last: String? = null
@@ -47,6 +47,13 @@ internal class NetworkFeed(private val send: (dns: String, v4: Boolean, v6: Bool
  */
 internal fun privateDnsStrictOf(monitored: Boolean?, system: () -> Boolean): Boolean = monitored ?: system()
 
+/**
+ * What a running monitor reads about strict Private DNS: its network's link ([linkStrict]) while
+ * it follows one, nothing (null) without a network, so the system's own setting is read then:
+ * the last network's reading stayed (or "off" for a monitor started offline).
+ */
+internal fun monitoredStrict(hasNetwork: Boolean, linkStrict: Boolean): Boolean? = if (hasNetwork) linkStrict else null
+
 /** Private DNS set to a strict hostname, or the active network's link having one: works while protection is off. */
 internal fun systemPrivateDnsStrict(ctx: Context): Boolean = runCatching {
     android.provider.Settings.Global.getString(ctx.contentResolver, "private_dns_mode") == "hostname" ||
@@ -64,22 +71,40 @@ internal fun systemPrivateDnsStrict(ctx: Context): Boolean = runCatching {
  */
 class NetworkMonitor(context: Context) : ConnectivityManager.NetworkCallback() {
     private val cm = context.getSystemService(ConnectivityManager::class.java)
+    /**
+     * Where the callbacks run: their lock, binder calls and the engine call stay off this
+     * process's main thread, which the service's commands and broadcasts need. Ends with [stop].
+     */
+    private val thread = HandlerThread("net-monitor").apply { start() }
     private val feed = NetworkFeed(NativeCore::nativeSetNetwork)
     @Volatile
     private var current: Network? = null
 
-    /** Private DNS in strict mode sends queries around the tunnel; the UI warns about it. */
+    /**
+     * Private DNS in strict mode sends queries around the tunnel; the UI warns about it. Null
+     * while no network is followed (see [monitoredStrict]).
+     */
     @Volatile
-    var privateDnsStrict = false
+    var privateDnsStrict: Boolean? = null
         private set
 
     /**
      * Tells the engine about the network the phone uses now, then follows it. Called before the
      * tunnel exists, so the system's default network is the physical one: the engine knows its
-     * resolvers before its first lookup (the callback's first answer arrives later on the main
-     * looper, and until then lookups failed and a network loss was recorded at every start).
+     * resolvers before its first lookup (the callback's first answer arrives later on its own
+     * thread, and until then lookups failed and a network loss was recorded at every start).
      */
     fun start() {
+        try {
+            follow()
+        } catch (e: RuntimeException) {
+            // The monitor is not kept by its owner then: its thread must not stay.
+            thread.quitSafely()
+            throw e
+        }
+    }
+
+    private fun follow() {
         val n = cm.activeNetwork
         val caps = n?.let { cm.getNetworkCapabilities(it) }
         val lp = n?.takeIf {
@@ -99,7 +124,7 @@ class NetworkMonitor(context: Context) : ConnectivityManager.NetworkCallback() {
             .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
             .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
             .build()
-        cm.registerBestMatchingNetworkCallback(request, this, Handler(Looper.getMainLooper()))
+        cm.registerBestMatchingNetworkCallback(request, this, Handler(thread.looper))
     }
 
     fun stop() {
@@ -108,6 +133,8 @@ class NetworkMonitor(context: Context) : ConnectivityManager.NetworkCallback() {
             cm.unregisterNetworkCallback(this)
         } catch (_: IllegalArgumentException) {
         }
+        // Callbacks already posted still run (the feed ignores them), then the thread ends.
+        thread.quitSafely()
     }
 
     override fun onAvailable(network: Network) = synchronized(this) {
@@ -123,12 +150,13 @@ class NetworkMonitor(context: Context) : ConnectivityManager.NetworkCallback() {
     override fun onLost(network: Network) = synchronized(this) {
         if (network == current) {
             current = null
+            privateDnsStrict = monitoredStrict(hasNetwork = false, linkStrict = false)
             push("", handle = 0)
         }
     }
 
     private fun apply(lp: LinkProperties) {
-        privateDnsStrict = lp.privateDnsServerName != null
+        privateDnsStrict = monitoredStrict(hasNetwork = true, linkStrict = lp.privateDnsServerName != null)
         val f = facts(lp.dnsServers, lp.linkAddresses.map { it.address }, lp.nat64Prefix != null)
         // The network's own search domains (DHCP option 15/119): a campus or company network
         // answers its own names with private addresses (split DNS), which is not rebinding.

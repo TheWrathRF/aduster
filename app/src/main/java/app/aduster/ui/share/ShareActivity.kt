@@ -97,6 +97,13 @@ internal fun shareActions(host: String, settings: Settings, site: SiteCheck?, pa
     }
 }
 
+/**
+ * Whether the sheet asks the protection process about the site: only with page filtering on in a
+ * build that has it. Otherwise the answer is always "no page filter", for which the sheet waited
+ * up to 3 s while the process bound.
+ */
+internal fun shareAsksTheCore(settings: Settings, pagesAvailable: Boolean): Boolean = pagesAvailable && settings.httpsFiltering
+
 /** What the sheet says when it has nothing to offer. */
 internal fun nothingToChange(settings: Settings, pagesAvailable: Boolean): String =
     if (pagesAvailable && settings.httpsFiltering) "Nothing to change: this site is allowed and never decrypted" else "Nothing to change: this site is allowed"
@@ -153,9 +160,12 @@ private fun ShareSheet(vm: MainViewModel, host: String, settings: Settings, onDo
     // The actions depend on the stored settings, not the placeholder shown before they are read.
     val read by vm.settingsRead.collectAsStateWithLifecycle()
     LaunchedEffect(host) {
-        site = withContext(Dispatchers.IO) {
-            vm.awaitCore()
-            vm.checkSite(host)
+        // Decided on the stored settings, not the placeholder shown before they are read.
+        if (shareAsksTheCore(vm.storedSettings(), HttpsConfig.available)) {
+            site = withContext(Dispatchers.IO) {
+                vm.awaitCore()
+                vm.checkSite(host)
+            }
         }
         checked = true
     }

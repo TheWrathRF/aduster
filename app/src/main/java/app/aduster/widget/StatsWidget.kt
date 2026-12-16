@@ -176,10 +176,19 @@ class StatsWidget : AppWidgetProvider() {
         private fun blockedToday(ctx: Context): Long {
             NativeCore.nativeBlockedToday().takeIf { it >= 0 }?.let { return it }
             // Engine not initialized in this process: fall back to the persisted counters.
-            val saved = runCatching { Json.parseToJsonElement(EngineConfig.statsFile(ctx).readText()).jsonObject }.getOrNull() ?: return 0
+            val text = runCatching { EngineConfig.statsFile(ctx).readText() }.getOrNull() ?: return 0
             val now = System.currentTimeMillis()
             val today = Math.floorDiv(now / 1000 + TimeZone.getDefault().getOffset(now) / 1000, 86_400L)
-            return if (saved["day"]?.jsonPrimitive?.long == today) saved["blocked"]?.jsonPrimitive?.long ?: 0 else 0
+            return savedBlockedToday(text, today)
         }
+
+        /**
+         * The count of day [today] in the saved counters [text]; 0 for another day or anything in
+         * another shape (read outside a guard, a field of another type ended the widget's thread).
+         */
+        internal fun savedBlockedToday(text: String, today: Long): Long = runCatching {
+            val saved = Json.parseToJsonElement(text).jsonObject
+            if (saved["day"]?.jsonPrimitive?.long == today) saved["blocked"]?.jsonPrimitive?.long ?: 0 else 0
+        }.getOrDefault(0)
     }
 }

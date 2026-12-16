@@ -219,4 +219,95 @@ class CaManagerTest {
         val sha = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         assertEquals(sha.uppercase().chunked(2).joinToString(":"), f)
     }
+
+    /** Keys a [FakeWrap] made and deleted. */
+    private class FakeKeys {
+        val retired = mutableListOf<String>()
+        var made = 0
+    }
+
+    /** A Keystore key stand-in: [broken] keys throw; [renewed] makes a key under a new name, [nextBroken] or not. */
+    private class FakeWrap(val name: String, val broken: Boolean, val keys: FakeKeys, val nextBroken: Boolean = false, val decryptsWrong: Boolean = false) : CaManager.Wrap {
+        override fun encrypt(plain: ByteArray): ByteArray = if (broken) throw java.security.InvalidKeyException("key invalidated") else name.encodeToByteArray() + plain.reversedArray()
+        override fun decrypt(blob: ByteArray): ByteArray = when {
+            broken -> throw java.security.InvalidKeyException("key invalidated")
+            decryptsWrong -> blob
+            else -> blob.copyOfRange(name.length, blob.size).reversedArray()
+        }
+        override fun renewed(): CaManager.Wrap {
+            keys.made++
+            return FakeWrap("$name+", nextBroken, keys)
+        }
+        override fun retire() {
+            keys.retired += name
+        }
+    }
+
+    private fun pairIn(dir: java.io.File): Pair<java.io.File, java.io.File> {
+        val cert = java.io.File(dir, "ca.pem").apply { writeText("old certificate") }
+        val key = java.io.File(dir, "ca.key.enc").apply { writeText("old key") }
+        return cert to key
+    }
+
+    private fun withDir(block: (java.io.File) -> Unit) {
+        val dir = java.nio.file.Files.createTempDirectory("aduster-ca").toFile()
+        try {
+            block(dir)
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    /**
+     * A wrap key the Keystore can no longer use (a system update, a reset secure element) is
+     * replaced by a key under a new name when a new certificate is made, and only then deleted:
+     * "Create a new certificate" deleted the files, then failed on that key every time, and the
+     * button went with the certificate.
+     */
+    @Test
+    fun aNewCertificateReplacesABrokenWrapKey() = withDir { dir ->
+        val (cert, key) = pairIn(dir)
+        val keys = FakeKeys()
+        assertTrue(CaManager.writePair(cert, key, "new certificate", "new key", FakeWrap("k1", broken = true, keys)))
+        assertEquals(listOf("k1"), keys.retired)
+        assertEquals("new certificate", cert.readText())
+        assertEquals("new key", FakeWrap("k1+", false, keys).decrypt(key.readBytes()).decodeToString())
+        // A key that encrypts but cannot give the key back is replaced too.
+        val (c2, k2) = pairIn(dir)
+        val wrong = FakeKeys()
+        assertTrue(CaManager.writePair(c2, k2, "new certificate", "new key", FakeWrap("k2", broken = false, wrong, decryptsWrong = true)))
+        assertEquals(listOf("k2"), wrong.retired)
+        // A working key stays: nothing made, nothing deleted.
+        val (c3, k3) = pairIn(dir)
+        val fine = FakeKeys()
+        assertTrue(CaManager.writePair(c3, k3, "new certificate", "new key", FakeWrap("k3", broken = false, fine)))
+        assertEquals(0, fine.made)
+        assertEquals(emptyList<String>(), fine.retired)
+    }
+
+    /**
+     * A Keystore that cannot wrap at all (failing for good, or for the moment) leaves the old
+     * pair and its key as they were: a working certificate keeps working, a broken one is still
+     * offered a new one. Only the new key that did not work is deleted.
+     */
+    @Test
+    fun aKeystoreThatCannotWrapLeavesTheOldPair() = withDir { dir ->
+        val (cert, key) = pairIn(dir)
+        val keys = FakeKeys()
+        assertFalse(CaManager.writePair(cert, key, "new certificate", "new key", FakeWrap("k1", broken = true, keys, nextBroken = true)))
+        assertEquals("old certificate", cert.readText())
+        assertEquals("old key", key.readText())
+        assertEquals("the old key kept", listOf("k1+"), keys.retired)
+        assertTrue(CaManager.needsNew(cert.exists(), null))
+    }
+
+    /** The key file names the Keystore key that wraps it; a file of an earlier version names none (the first key). */
+    @Test
+    fun aKeyFileNamesItsWrapKey() {
+        val blob = CaManager.withAlias("aduster-ca-wrap-1734300000000", byteArrayOf(1, 2, 3))
+        assertEquals("aduster-ca-wrap-1734300000000" to listOf<Byte>(1, 2, 3), CaManager.aliasOf(blob).let { it.first to it.second.toList() })
+        val old = ByteArray(40) { it.toByte() }
+        assertEquals(null, CaManager.aliasOf(old).first)
+        assertTrue(CaManager.aliasOf(old).second.contentEquals(old))
+    }
 }

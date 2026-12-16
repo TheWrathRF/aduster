@@ -1,6 +1,7 @@
 package app.aduster.vpn
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Test
 
 /** Saved reports name visited hosts: only the newest stay in Downloads. */
@@ -29,5 +30,38 @@ class ReportsTest {
         assertEquals(13L, Reports.savedId(copies, saved))
         // Never another report, never a file that is not a report.
         assertEquals(null, Reports.savedId(mapOf(older, "Aduster_report_20261125-101500.txt" to 20L), saved))
+    }
+
+    /**
+     * The report just saved stays when older ones are deleted, also when the system gave it
+     * another name (" (1)") because a report of the same second was there: it was looked for
+     * under the name asked for, and with a clock set back it was the one deleted.
+     */
+    @Test
+    fun theReportJustSavedStaysUnderTheNameItGot() {
+        val found = (1..10).associate { "Aduster_report_202612${10 + it}-120000.json" to it.toLong() } +
+            ("Aduster_report_20261201-090000 (1).json" to 99L) + ("Aduster_report_20261201-090000.json" to 98L)
+        val gone = Reports.prunable(found, savedId = 99L)
+        assertFalse("Aduster_report_20261201-090000 (1).json" in gone)
+        assertEquals(listOf("Aduster_report_20261211-120000.json", "Aduster_report_20261201-090000.json"), gone)
+    }
+
+    /** The APK's SHA-256 is worked out once per installed file, not on every export (about 18 MB each time). */
+    @Test
+    fun theApkIsHashedOncePerInstall() {
+        val hash = Reports.ApkHash()
+        var runs = 0
+        val compute = { runs++; "ab12" }
+        assertEquals("ab12", hash.of("/data/app/base.apk", 1_000, 18_000_000, compute))
+        assertEquals("ab12", hash.of("/data/app/base.apk", 1_000, 18_000_000, compute))
+        assertEquals(1, runs)
+        hash.of("/data/app/base.apk", 2_000, 18_100_000, compute)
+        assertEquals("an update", 2, runs)
+        // A hash that could not be read is tried again next time.
+        val failing = Reports.ApkHash()
+        var tries = 0
+        failing.of("/x.apk", 1, 1) { tries++; "" }
+        failing.of("/x.apk", 1, 1) { tries++; "" }
+        assertEquals(2, tries)
     }
 }

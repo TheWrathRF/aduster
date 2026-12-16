@@ -762,6 +762,7 @@ object FilterUpdater {
         val base = URL(listUrl)
         val parts = linkedMapOf<String, PartMeta>()
         var changed = false
+        val updated = HashSet<String>()
         var error: String? = null
         var unreachable = false
         var level = names
@@ -791,7 +792,7 @@ object FilterUpdater {
             for ((name, p, r) in results) {
                 when (r) {
                     is Fetch.Updated -> {
-                        changed = true
+                        updated += name
                         parts[name] = PartMeta(r.etag, r.lastModified, scan = r.scan)
                     }
                     is Fetch.NotModified -> parts[name] = (p ?: PartMeta()).let { if (r.scan != null) it.copy(scan = r.scan) else it }
@@ -807,6 +808,8 @@ object FilterUpdater {
                         if (p != null) parts[name] = p
                     }
                 }
+                // A stored copy kept by a failed or held-back check takes its room too.
+                if ((r is Fetch.Failed || r is Fetch.Shrunk) && name in parts) left.addAndGet(-File(dir, name).length())
                 val file = File(dir, name)
                 if (file.exists()) next += scanOf(file, parts[name]?.scan).includes
             }
@@ -814,6 +817,13 @@ object FilterUpdater {
             depth++
         }
         if (left.get() < 0) error = PARTS_TOO_LARGE
+        // What stays on disk holds the limit, kept copies counted: the parts new in this check go
+        // first, then the last ones (two kept parts and a new one stayed at 1.5 times the limit,
+        // and the compiler read only part of them).
+        if (keepWithin(parts, prev.keys, dir, includeBytes)) error = PARTS_TOO_LARGE
+        // Changed: a part kept is new on disk, or the parts are others (a new part dropped again
+        // by the limit leaves the disk as it was).
+        if (updated.any { it in parts }) changed = true
         // Files the list no longer includes (a download of a concurrent update is left alone).
         dir.listFiles()?.forEach {
             if (it.name in parts) return@forEach
@@ -821,6 +831,23 @@ object FilterUpdater {
         }
         if (parts.keys != prev.keys) changed = true
         Includes(parts, changed, error, unreachable)
+    }
+
+    /**
+     * Takes parts out of [parts] until their files in [dir] hold [limit] together: those not in
+     * [before] (new in this check) first, then from the last; true when any went (their files go
+     * with the clean-up of parts no longer listed).
+     */
+    private fun keepWithin(parts: MutableMap<String, PartMeta>, before: Set<String>, dir: File, limit: Long): Boolean {
+        var total = parts.keys.sumOf { File(dir, it).length() }
+        if (total <= limit) return false
+        val order = parts.keys.filter { it !in before }.asReversed() + parts.keys.filter { it in before }.asReversed()
+        for (name in order) {
+            if (total <= limit) break
+            total -= File(dir, name).length()
+            parts.remove(name)
+        }
+        return true
     }
 
     /** A download's temporary file: the file's name, ".part-" and the download's numbers (see [fetch]). */
@@ -1146,6 +1173,9 @@ object FilterUpdater {
         // Unique per download: two updates running at once never write or delete each other's file.
         val tmp = File(target.path + ".part-" + android.os.Process.myPid() + "-" + downloads.incrementAndGet() + "-" + System.nanoTime())
         var conn: HttpURLConnection? = null
+        // Room in [left] this download took: given back when it is not kept (the stored copy it
+        // leaves in place takes its room in [fetchParts]).
+        var streamed = 0L
         return try {
             conn = connect(url) { c ->
                 c.connectTimeout = 15_000
@@ -1164,6 +1194,7 @@ object FilterUpdater {
                     // One pass: written to the temporary file while its hash, rule lines and
                     // includes are taken.
                     val scanner = ListScanner()
+                    streamed = 0L
                     conn.inputStream.use { input ->
                         tmp.outputStream().buffered().use { out ->
                             val buf = ByteArray(64 * 1024)
@@ -1172,7 +1203,10 @@ object FilterUpdater {
                                 if (n < 0) break
                                 if (scanner.size + n > MAX_BYTES) throw IOException(LIST_TOO_LARGE)
                                 // The parts of one list together (see [fetchParts]).
-                                if (left != null && left.addAndGet(-n.toLong()) < 0) throw IOException(PARTS_TOO_LARGE)
+                                if (left != null) {
+                                    streamed += n
+                                    if (left.addAndGet(-n.toLong()) < 0) throw IOException(PARTS_TOO_LARGE)
+                                }
                                 scanner.feed(buf, n)
                                 out.write(buf, 0, n)
                             }
@@ -1181,6 +1215,7 @@ object FilterUpdater {
                     val scan = scanner.finish()
                     if (!scanner.looksLikeFilterList()) {
                         tmp.delete()
+                        left?.addAndGet(streamed)
                         return Fetch.Failed("not a filter list")
                     }
                     val old = if (target.exists()) lazy { scanOf(target, stored) } else null
@@ -1192,6 +1227,7 @@ object FilterUpdater {
                             (held.since > 0 && now - held.since >= HOLD_MAX_MS)
                         if (n * 2 < before && !confirmed) {
                             tmp.delete()
+                            left?.addAndGet(streamed)
                             val since = if (held.since > 0) held.since else now
                             return Fetch.Shrunk("the list shrank from ${"%,d".format(java.util.Locale.US, before)} to ${"%,d".format(java.util.Locale.US, n)} rules; kept the previous copy", Held(scan.size, n, since))
                         }
@@ -1211,6 +1247,7 @@ object FilterUpdater {
             }
         } catch (e: Exception) {
             tmp.delete()
+            left?.addAndGet(streamed)
             Fetch.Failed(e.message ?: e.javaClass.simpleName)
         } finally {
             conn?.disconnect()

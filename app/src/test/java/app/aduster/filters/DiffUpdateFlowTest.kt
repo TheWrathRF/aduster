@@ -17,9 +17,17 @@ import java.util.concurrent.atomic.AtomicInteger
  */
 class DiffUpdateFlowTest {
     /** These tests serve lists from this computer, which the app refuses as a local address. */
+    /** The app's own refusal, put back after each test: a later test class must not run without it. */
+    private val appRefuse = FilterUpdater.refuse
+
     @org.junit.Before
     fun allowTheLocalServer() {
         FilterUpdater.refuse = { null }
+    }
+
+    @org.junit.After
+    fun putTheRefusalBack() {
+        FilterUpdater.refuse = appRefuse
     }
 
     private fun withSum(t: String) = t.replace("SUM", DiffUpdates.abpChecksum(t.replace("SUM", "x")))

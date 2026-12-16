@@ -27,7 +27,6 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
-import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
@@ -63,6 +62,8 @@ import app.aduster.ui.common.SectionHeading
 import app.aduster.ui.common.TextAction
 import app.aduster.ui.common.ToggleRow
 import app.aduster.ui.common.ValueText
+import app.aduster.ui.filters.EditorDraft
+import app.aduster.ui.filters.EditorDraftSaver
 import app.aduster.ui.theme.AdIcons
 import app.aduster.ui.theme.LocalPalette
 import app.aduster.ui.theme.Type
@@ -90,12 +91,28 @@ fun HttpsScreen(vm: MainViewModel, onBack: () -> Unit) {
     var showCertDetails by rememberSaveable { mutableStateOf(false) }
     // Null until the stored list is read: the editor never starts from placeholder settings,
     // where "Save" would erase the list (the same guard as My rules).
-    var edited by rememberSaveable(stateSaver = app.aduster.ui.filters.EditorTextSaver) { mutableStateOf<String?>(null) }
-    LaunchedEffect(Unit) { if (edited == null) edited = vm.storedSettings().httpsExclusions }
-    val exclusions = edited.orEmpty()
-    val dirty = edited != null && exclusions.trim() != s.httpsExclusions
+    var draft by rememberSaveable(stateSaver = EditorDraftSaver) { mutableStateOf<EditorDraft?>(null) }
+    LaunchedEffect(Unit) {
+        val stored = vm.storedSettings().httpsExclusions
+        draft = draft?.based(stored) ?: EditorDraft.loaded(stored, trimStart = true)
+    }
+    // A host stored elsewhere while this screen is open (Share to Aduster's Never decrypt) is
+    // taken in while the user has typed nothing, as in My rules.
+    val read by vm.settingsRead.collectAsStateWithLifecycle()
+    LaunchedEffect(s.httpsExclusions, read, draft == null) { if (read) draft = draft?.stored(s.httpsExclusions) }
+    val exclusions = draft?.text.orEmpty()
+    val dirty = draft?.changed == true
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     val scope = rememberCoroutineScope()
+
+    /** Saves what the user changed, once; a failed write leaves it changed (see [EditorDraft.afterSave]). */
+    fun save(toast: String? = null) {
+        val d = draft?.takeIf { it.changed } ?: return
+        val want = d.toSave
+        draft = d.saving()
+        val write = vm.update(saved = toast) { it.copy(httpsExclusions = want) }
+        scope.launch { draft = draft?.afterSave(want, write.await()) }
+    }
 
     // Re-check every time the user comes back from system settings.
     LaunchedEffect(lifecycle) {
@@ -113,18 +130,14 @@ fun HttpsScreen(vm: MainViewModel, onBack: () -> Unit) {
 
     // Leaving the screen saves the edits, as My rules does; not on a rotation.
     val activity = ctx as? android.app.Activity
-    val latestText by rememberUpdatedState(exclusions)
-    val latestDirty by rememberUpdatedState(dirty)
     DisposableEffect(Unit) {
         onDispose {
-            if (latestDirty && activity?.isChangingConfigurations != true) {
-                vm.update(saved = "Never-decrypt list saved") { it.copy(httpsExclusions = latestText.trim()) }
-            }
+            if (activity?.isChangingConfigurations != true) save("Never-decrypt list saved")
         }
     }
     // Leaving the app saves too, as in My rules.
     LifecycleEventEffect(Lifecycle.Event.ON_STOP) {
-        if (latestDirty && activity?.isChangingConfigurations != true) vm.update { it.copy(httpsExclusions = latestText.trim()) }
+        if (activity?.isChangingConfigurations != true) save()
     }
 
     val folded = certificateStepsFolded(installed, needsNew)
@@ -258,7 +271,7 @@ fun HttpsScreen(vm: MainViewModel, onBack: () -> Unit) {
         Note("Banks, payments, government, health and sign-in pages are always left alone. Add your own, one site per line.")
         BasicTextField(
             value = exclusions,
-            onValueChange = { if (edited != null) edited = it },
+            onValueChange = { v -> draft = draft?.typed(v) },
             textStyle = Type.mono.copy(color = p.text),
             cursorBrush = SolidColor(p.accent),
             modifier = Modifier
@@ -283,7 +296,7 @@ fun HttpsScreen(vm: MainViewModel, onBack: () -> Unit) {
         if (dirty) {
             Row(Modifier.padding(horizontal = Gutter)) {
                 Spacer(Modifier.weight(1f))
-                TextAction("Save") { vm.update { it.copy(httpsExclusions = exclusions.trim()) } }
+                TextAction("Save") { save() }
             }
         }
 

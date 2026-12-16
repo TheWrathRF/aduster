@@ -37,12 +37,26 @@ object Timeline {
     @Synchronized
     fun add(ctx: Context, event: String, reason: String? = null, time: Long = System.currentTimeMillis(), code: String? = null) {
         val list = (read(ctx) + Entry(time, event, reason, code)).sortedBy { it.time }.takeLast(MAX)
-        val dir = ctx.filesDir
-        runCatching {
-            val tmp = File(dir, "$FILE.tmp")
-            tmp.writeText(json(list).toString())
-            tmp.renameTo(File(dir, FILE))
-        }
+        // Synced and moved over the old file whole: a power cut right after a stop kept an
+        // empty or half file (written without a sync, and a failed rename went unseen).
+        runCatching { app.aduster.https.CaManager.writeWhole(File(ctx.filesDir, FILE), json(list).toString().encodeToByteArray()) }
+            .onFailure { runCatching { android.util.Log.w("Aduster", "timeline not written: $it") } }
+    }
+
+    /**
+     * Protection was on when the timeline was last written, but no stop was recorded: the
+     * `:core` process ended while protecting (an app update, a crash, the system). Android keeps
+     * how and when; that goes into the timeline, so a gap in protection is never unexplained.
+     */
+    @Synchronized
+    fun noteUnrecordedStop(ctx: Context) {
+        // Exits of both processes come in one list, newest first: enough of them that a `:core`
+        // exit is found behind several of the UI process's.
+        val last = read(ctx).lastOrNull() ?: return
+        if (last.event == STOPPED) return
+        val exit = ProcessExits.recent(ctx, 32).firstOrNull { it.process.endsWith(":core") && it.time > last.time } ?: return
+        val code = if (exit.reason == "app updated") "app_updated" else if (exit.notable) "failure" else "process_ended"
+        add(ctx, STOPPED, "the filtering process ended (${exit.reason})", exit.time, code)
     }
 
     /** Oldest first. */

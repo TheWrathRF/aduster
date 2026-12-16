@@ -7,6 +7,7 @@ import app.aduster.filters.UserRules
 import app.aduster.ui.share.ShareAction
 import app.aduster.ui.share.nothingToChange
 import app.aduster.ui.share.shareActions
+import app.aduster.ui.share.shareAsksTheCore
 import app.aduster.ui.share.sharedHost
 import org.junit.Assert.assertEquals
 import org.junit.Test
@@ -89,5 +90,17 @@ class ShareLogicTest {
         // Already allowed and never decrypted: nothing left to offer.
         val done = Settings(httpsFiltering = true, userRules = "@@||news.example^", httpsExclusions = "news.example")
         assertEquals(emptyList<ShareAction>(), shareActions("news.example", done, null, pagesAvailable = true, userExcluded = true))
+    }
+
+    /**
+     * The sheet asks the protection process about the site only where an answer can change what
+     * it offers (page filtering on in a build that has it): otherwise it waited up to 3 s for an
+     * answer that was always "no page filter".
+     */
+    @Test
+    fun theSheetAsksAboutTheSiteOnlyWithPageFiltering() {
+        assertEquals(true, shareAsksTheCore(Settings(httpsFiltering = true), pagesAvailable = true))
+        assertEquals(false, shareAsksTheCore(Settings(httpsFiltering = false), pagesAvailable = true))
+        assertEquals(false, shareAsksTheCore(Settings(httpsFiltering = true), pagesAvailable = false))
     }
 }

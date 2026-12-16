@@ -188,7 +188,10 @@ class DiffUpdatesTest {
         val bean = ManagementFactory.getThreadMXBean() as com.sun.management.ThreadMXBean
         val id = Thread.currentThread().id
         DiffUpdates.applyRcs(old, patch)?.let { DiffUpdates.checksumHolds(it) } // warm-up
+        // A JVM without the counter answers -1 to both reads: 0 bytes, and the limit below held for nothing.
+        assertTrue("the thread allocation counter is on", bean.isThreadAllocatedMemorySupported && bean.isThreadAllocatedMemoryEnabled)
         val before = bean.getThreadAllocatedBytes(id)
+        assertTrue("the counter reads", before >= 0)
         val next = DiffUpdates.applyRcs(old, patch, 64L * 1024 * 1024)
         val holds = next?.let { DiffUpdates.checksumHolds(it) }
         val allocated = bean.getThreadAllocatedBytes(id) - before
