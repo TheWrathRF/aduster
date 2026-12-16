@@ -2,18 +2,19 @@ package app.aduster.ui.home
 
 import android.content.Context
 import android.content.Intent
+import android.net.Uri
+import android.provider.Settings as AndroidSettings
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.core.Animatable
-import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.gestures.awaitEachGesture
-import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -21,26 +22,24 @@ import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
-import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.wrapContentWidth
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
-import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Text
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -51,63 +50,75 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
-import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.onClick
+import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.repeatOnLifecycle
 import app.aduster.core.Upstreams
+import app.aduster.filters.Device
+import app.aduster.filters.FilterCatalog
+import app.aduster.filters.FilterMeta
+import app.aduster.filters.FilterUpdater
 import app.aduster.https.HttpsConfig
+import app.aduster.settings.Settings
 import app.aduster.ui.DayStat
 import app.aduster.ui.MainViewModel
 import app.aduster.ui.Stats
 import app.aduster.ui.Sub
 import app.aduster.ui.ago
 import app.aduster.ui.appName
-import app.aduster.ui.common.AdDialog
+import app.aduster.ui.common.AdSheet
 import app.aduster.ui.common.AppIcon
+import app.aduster.ui.common.AppRowText
 import app.aduster.ui.common.Card
 import app.aduster.ui.common.Chevron
 import app.aduster.ui.common.Corners
 import app.aduster.ui.common.Group
 import app.aduster.ui.common.Gutter
 import app.aduster.ui.common.Haptics
+import app.aduster.ui.common.IconRowText
 import app.aduster.ui.common.ListRow
-import app.aduster.ui.common.Metric
 import app.aduster.ui.common.Motion
 import app.aduster.ui.common.PillButton
 import app.aduster.ui.common.Protection
-import app.aduster.ui.common.ProtectionMark
 import app.aduster.ui.common.RollingNumber
 import app.aduster.ui.common.RowIcon
 import app.aduster.ui.common.SectionHeading
+import app.aduster.ui.common.SheetRow
 import app.aduster.ui.common.ValueText
 import app.aduster.ui.common.groupItems
-import app.aduster.ui.counted
-import app.aduster.ui.filters.activeRuleCount
+import app.aduster.ui.filters.listsNothingNew
 import app.aduster.ui.fmt
+import app.aduster.ui.historySlots
 import app.aduster.ui.hm
-import app.aduster.ui.percent
+import app.aduster.ui.settings.DnsServerSheet
 import app.aduster.ui.theme.AdIcons
 import app.aduster.ui.theme.LocalPalette
 import app.aduster.ui.theme.Type
 import app.aduster.ui.theme.pastBar
+import app.aduster.vpn.Timeline
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
-import java.text.SimpleDateFormat
-import java.util.Date
+import java.time.LocalDate
+import java.time.format.DateTimeFormatter
 import java.util.Locale
 import java.util.TimeZone
 
@@ -116,7 +127,6 @@ fun HomeScreen(
     vm: MainViewModel,
     onStart: () -> Unit,
     open: (Sub) -> Unit,
-    openSettings: () -> Unit,
     openFilters: () -> Unit,
     openLog: () -> Unit = {},
 ) {
@@ -129,8 +139,9 @@ fun HomeScreen(
     val meta by vm.filterMeta.collectAsStateWithLifecycle()
     val labels by vm.labels.collectAsStateWithLifecycle()
     val iconVersion by vm.iconVersion.collectAsStateWithLifecycle()
-    var pauseSheet by remember { mutableStateOf(false) }
-    var offDialog by remember { mutableStateOf(false) }
+    var pauseSheet by rememberSaveable { mutableStateOf(false) }
+    var offDialog by rememberSaveable { mutableStateOf(false) }
+    var dnsSheet by rememberSaveable { mutableStateOf(false) }
 
     // Until the core answers, the state comes from what the user last chose and the
     // buttons wait: no false "Off" and no tap on a "Turn on" that is not real. Before even
@@ -149,166 +160,261 @@ fun HomeScreen(
 
     // Re-checked when returning from system Settings or Page filtering.
     var localPrivateDnsStrict by remember { mutableStateOf(false) }
-    var caInstalled by remember { mutableStateOf<Boolean?>(null) }
+    val caInstalled by vm.caInstalled.collectAsStateWithLifecycle()
     LaunchedEffect(lifecycle) {
         lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
             localPrivateDnsStrict = withContext(Dispatchers.IO) { vm.privateDnsStrict() }
-            caInstalled = if (HttpsConfig.available) withContext(Dispatchers.IO) { vm.caInstalled() } else false
         }
     }
 
     // Timeline while off: explains an unexpected stop and tells whether protection has ever run.
-    var timeline by remember { mutableStateOf<List<app.aduster.vpn.Timeline.Entry>?>(null) }
+    var timeline by remember { mutableStateOf<List<Timeline.Entry>?>(null) }
     LaunchedEffect(known) {
         timeline = if (unknown || running) null else withContext(Dispatchers.IO) { vm.timeline() }
     }
     val stopped = timeline?.let { stopNote(it) }?.takeIf { !running }
     val firstRun = !unknown && timeline != null && isFirstRun(running, stats, timeline!!)
     val privateDnsStrict = stats.privateDnsStrict || localPrivateDnsStrict
-    val setupRow = if (unknown) null else homeSetupRow(
-        privateDnsStrict = privateDnsStrict,
-        httpsAvailable = HttpsConfig.available,
-        httpsOn = s.httpsFiltering,
-        caInstalled = caInstalled != false,
-    )
-    // Avoid showing Private DNS twice when the Setup row already surfaces it.
     val warnings = if (unknown) emptyList() else listOfNotNull(stopped?.let { Warning(it, Fix.DIAGNOSTICS) }) +
-        homeWarnings(stats, s.httpsFiltering).filterNot { setupRow?.fix == SetupFix.PRIVATE_DNS && it.text.startsWith("Private DNS") }
+        homeWarnings(stats, s.httpsFiltering, privateDnsStrict)
 
-    @Composable
-    fun SetupRowCard(setupRow: SetupRow) {
-        Group(Modifier.padding(top = 12.dp)) {
-            row {
-                ListRow(
-                    title = setupRow.title,
-                    detail = setupRow.detail,
-                    onClick = {
-                        when (setupRow.fix) {
-                            SetupFix.PRIVATE_DNS -> openPrivateDnsSettings(ctx)
-                            SetupFix.HTTPS -> open(Sub.HTTPS)
-                        }
-                    },
-                    leading = { RowIcon(if (setupRow.warn) AdIcons.Warn else AdIcons.Filters, tint = if (setupRow.warn) p.warn else p.accent) },
-                ) { Chevron() }
-            }
-        }
+    val device = remember { Device.current() }
+    val pagesActive = HttpsConfig.available && s.httpsFiltering && caInstalled != false
+    val activeLists = remember(s, pagesActive, device) { activeListCount(s, pagesActive, device) }
+    val inUse = remember(s, pagesActive) { FilterUpdater.downloaded(s, pagesActive) }
+
+    val now = System.currentTimeMillis()
+    val today = if (stats.day > 0) stats.day else Math.floorDiv(now + TimeZone.getDefault().getOffset(now), 86_400_000L)
+    val days = remember(stats.history, stats.day, stats.queries, stats.blocked) {
+        historySlots(stats.history, DayStat(stats.day, stats.queries, stats.blocked), WEEK)
     }
+    val hasChart = remember(days) { days.any { (it?.blocked ?: 0L) > 0L } }
+    // The chosen day by its date, not its slot: at midnight the slots move one day on.
+    var selectedEpoch by rememberSaveable { mutableStateOf<Long?>(null) }
+    LaunchedEffect(hasChart) { if (!hasChart) selectedEpoch = null }
+    val activeDay = selectedEpoch?.takeIf { hasChart }?.let { e -> (days.lastIndex - (today - e)).toInt().takeIf { it in 0 until days.lastIndex } }
+    val activeIndex = activeDay ?: days.lastIndex
+    val shownDay = days.getOrNull(activeIndex)
+    val heroCount = if (activeDay == null) stats.blocked else (shownDay?.blocked ?: 0L)
+    val heroCaption = blockedDayCaption(activeIndex, days.lastIndex, today)
 
-    LazyColumn(Modifier.fillMaxWidth(), contentPadding = PaddingValues(top = 16.dp, bottom = 28.dp)) {
+    LazyColumn(Modifier.fillMaxWidth(), contentPadding = PaddingValues(bottom = 28.dp)) {
         item(key = "status") {
-            // The status card: a large mark and state word, centred, the actions full width under
-            // them, then any first-run note and warnings.
-            Card(color = p.tone) {
-                Column(Modifier.fillMaxWidth().padding(top = 10.dp), horizontalAlignment = Alignment.CenterHorizontally) {
-                    ProtectionMark(state, p.text, p.accent, p.warn, p.faint, size = 104.dp)
-                    Spacer(Modifier.height(16.dp))
-                    AnimatedContent(
-                        targetState = state,
-                        transitionSpec = { fadeIn(tween(Motion.MEDIUM, delayMillis = Motion.SHORT)) togetherWith fadeOut(tween(Motion.SHORT)) },
-                        label = "state title",
-                    ) { st ->
-                        Text(
-                            stateTitle(st),
-                            // TalkBack says the new state when it changes, also when a tap elsewhere changed it.
-                            modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
-                            style = Type.display,
-                            color = when (st) {
-                                Protection.ON -> p.text
-                                Protection.PAUSED -> p.warn
-                                Protection.OFF -> p.muted
-                            },
-                            textAlign = TextAlign.Center,
-                        )
+            // The hero header on the subtle tone surface with the robot standing on its horizon.
+            // The robot's paws hang 17 units below its box: the 18 dp bottom padding below the
+            // tone fill keeps them inside this item without clipping.
+            Column(Modifier.fillMaxWidth()) {
+                FlowRow(
+                    Modifier
+                        .fillMaxWidth()
+                        .background(p.tone)
+                        .padding(start = Gutter, end = Gutter, top = 8.dp, bottom = 4.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                    itemVerticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Row(
+                        Modifier.padding(end = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(9.dp),
+                    ) {
+                        Box(Modifier.size(26.dp)) {
+                            Icon(AdIcons.LogoBody, null, tint = p.text, modifier = Modifier.size(26.dp))
+                            Icon(AdIcons.LogoBar, null, tint = p.text2, modifier = Modifier.size(26.dp))
+                        }
+                        val detail = statusDetail(state, s.pausedUntil)
+                        Column {
+                            AnimatedContent(
+                                targetState = state,
+                                transitionSpec = { fadeIn(tween(Motion.MEDIUM, delayMillis = Motion.SHORT)) togetherWith fadeOut(tween(Motion.SHORT)) },
+                                label = "state title",
+                            ) { st ->
+                                Text(
+                                    stateTitle(st),
+                                    // TalkBack says the new state when it changes, also when a tap elsewhere changed it.
+                                    modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+                                    style = Type.dialogTitle,
+                                    color = if (st == Protection.OFF) p.muted else p.text,
+                                )
+                            }
+                            if (detail != null) {
+                                Text(detail, style = Type.small, color = p.muted)
+                            }
+                        }
                     }
-                    val detail = statusDetail(state, stats.httpsActive, s.pausedUntil, unknown)
-                    if (detail != null) {
-                        Spacer(Modifier.height(2.dp))
-                        Text(detail, style = Type.body, color = p.text2, textAlign = TextAlign.Center)
-                    }
-                    Spacer(Modifier.height(24.dp))
-                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
-                        val wide = Modifier.weight(1f)
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
                         when {
-                            unknown -> PillButton("…", wide, height = ActionHeight, enabled = false) {}
+                            unknown -> PillButton("…", height = HeroButtonHeight, enabled = false) {}
                             paused -> {
-                                PillButton("Resume", wide, filled = true, color = p.warn, height = ActionHeight) { Haptics.confirm(view); vm.resume() }
+                                PillButton("Resume", filled = true, color = p.text, inkColor = p.bg, height = HeroButtonHeight, icon = AdIcons.Play) {
+                                    Haptics.confirm(view)
+                                    vm.resume()
+                                }
                                 OffButton { offDialog = true }
                             }
                             running -> {
-                                PauseButton(wide) { pauseSheet = true }
+                                PillButton("Pause", filled = false, height = HeroButtonHeight, icon = AdIcons.Pause) { pauseSheet = true }
                                 OffButton { offDialog = true }
                             }
-                            else -> PillButton("Turn on", wide, filled = true, height = ActionHeight) { Haptics.toggle(view, true); onStart() }
+                            else -> PillButton("Turn on", filled = true, height = HeroButtonHeight, icon = AdIcons.Play) {
+                                Haptics.toggle(view, true)
+                                onStart()
+                            }
                         }
                     }
                 }
-                if (firstRun) {
-                    Spacer(Modifier.height(16.dp))
-                    FirstRunNote()
+                Box(Modifier.fillMaxWidth().padding(bottom = 18.dp)) {
+                    Box(Modifier.fillMaxWidth().height(MascotHeight).background(p.tone))
+                    AdusterMascot(
+                        sleeping = paused || !running,
+                        modifier = Modifier.fillMaxWidth().height(MascotHeight),
+                    )
                 }
-                if (warnings.isNotEmpty()) {
-                    Spacer(Modifier.height(14.dp))
-                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        warnings.forEach { w ->
-                            WarningRow(w.text) {
-                                when (w.fix) {
-                                    Fix.HTTPS -> open(Sub.HTTPS)
-                                    Fix.DIAGNOSTICS -> open(Sub.DIAGNOSTICS)
-                                    Fix.VPN_SETTINGS -> runCatching { ctx.startActivity(Intent(android.provider.Settings.ACTION_VPN_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) }
-                                    Fix.RELEASE -> runCatching { ctx.startActivity(Intent(Intent.ACTION_VIEW, android.net.Uri.parse(RELEASES))) }
-                                }
-                            }
+            }
+        }
+
+        if (firstRun) {
+            item(key = "first-run") {
+                Card(Modifier.padding(top = 6.dp)) { FirstRunNote() }
+            }
+        }
+
+        if (warnings.isNotEmpty()) {
+            item(key = "warnings") {
+                Group(Modifier.padding(top = 8.dp), dividerStart = IconRowText) {
+                    warnings.forEach { w ->
+                        row {
+                            ListRow(
+                                title = w.text,
+                                leading = { RowIcon(AdIcons.Warn, tint = p.warn) },
+                                onClick = {
+                                    when (w.fix) {
+                                        Fix.HTTPS -> open(Sub.HTTPS)
+                                        Fix.DIAGNOSTICS -> open(Sub.DIAGNOSTICS)
+                                        Fix.PRIVATE_DNS -> openPrivateDnsSettings(ctx)
+                                        Fix.VPN_SETTINGS -> runCatching { ctx.startActivity(Intent(AndroidSettings.ACTION_VPN_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) }
+                                        Fix.RELEASE -> runCatching { ctx.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(RELEASES))) }
+                                    }
+                                },
+                            ) { Chevron() }
                         }
                     }
                 }
             }
         }
 
-        // A warning (strict Private DNS goes around the filter) stays in view under the status card:
-        // after the numbers it was below the fold while the card said Protected.
-        if (setupRow != null && setupRow.warn) item(key = "setup-row") { SetupRowCard(setupRow) }
-
         item(key = "numbers") {
-            // Today's blocked count, its share of requests, and this week's chart above the fold.
-            Card(Modifier.padding(top = 12.dp)) {
-                val trend = remember(stats.history, stats.day, stats.blocked) {
-                    weekTrend(app.aduster.ui.historySlots(stats.history, DayStat(stats.day, stats.queries, stats.blocked), 14))
+            // Today's (or selected day's) blocked count, View log link, and quiet 7-day chart directly on the canvas.
+            Column(Modifier.fillMaxWidth().padding(top = 8.dp)) {
+                val trend = remember(stats.history, stats.day, stats.queries, stats.blocked) {
+                    weekTrend(historySlots(stats.history, DayStat(stats.day, stats.queries, stats.blocked), 14))
                 }
-                Column(Modifier.clearAndSetSemantics { contentDescription = listOfNotNull("Blocked today: ${fmt(stats.blocked)}", trend).joinToString(", ") }) {
-                    RollingNumber(fmt(stats.blocked), Type.display, p.text, value = stats.blocked, animate = !unknown)
-                    // The badge goes under the words when both do not fit (large fonts).
-                    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(4.dp), itemVerticalAlignment = Alignment.CenterVertically) {
-                        Text("Blocked today", style = Type.small, color = p.muted)
-                        if (trend != null) {
-                            Text(
-                                trend,
-                                style = Type.small,
-                                color = p.accent,
-                                modifier = Modifier.clip(RoundedCornerShape(10.dp)).background(p.surfaceHigh).padding(horizontal = 8.dp, vertical = 2.dp),
-                            )
-                        }
+                FlowRow(
+                    Modifier.fillMaxWidth().padding(horizontal = Gutter + 2.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                    itemVerticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(
+                        Modifier.clearAndSetSemantics {
+                            contentDescription = listOfNotNull("$heroCaption: ${fmt(heroCount)}", if (activeDay == null) trend else null).joinToString(", ")
+                        },
+                    ) {
+                        RollingNumber(fmt(heroCount), Type.hero, p.text, value = heroCount, animate = !unknown)
+                        Text(heroCaption, style = Type.small, color = p.text2)
+                    }
+                    Row(
+                        Modifier
+                            .defaultMinSize(minHeight = 48.dp)
+                            .clip(RoundedCornerShape(Corners.outer))
+                            .clickable(role = Role.Button, onClick = openLog)
+                            .padding(horizontal = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text("View log", style = Type.bodyStrong.copy(fontSize = 14.sp), color = p.text2)
+                        Spacer(Modifier.width(2.dp))
+                        Icon(AdIcons.Chevron, null, tint = p.text2, modifier = Modifier.size(16.dp))
                     }
                 }
                 Spacer(Modifier.height(14.dp))
-                // How much of what apps asked for today was blocked: one bar and one line.
-                val share by animateFloatAsState(stats.dnsRatio.toFloat().coerceIn(0f, 1f), tween(Motion.LONG * 2, easing = Motion.Emphasized), label = "share")
-                Canvas(Modifier.fillMaxWidth().height(8.dp)) {
-                    val r = CornerRadius(size.height / 2, size.height / 2)
-                    drawRoundRect(p.surfaceHigh, cornerRadius = r)
-                    if (share > 0f) drawRoundRect(p.blocked, size = Size((size.width * share).coerceAtLeast(size.height), size.height), cornerRadius = r)
-                }
-                Spacer(Modifier.height(6.dp))
-                Text(requestShare(stats, HttpsConfig.available), style = Type.small, color = p.muted)
-                Spacer(Modifier.height(18.dp))
-                WeekChart(stats)
+                WeekChart(
+                    days = days,
+                    today = today,
+                    selected = activeDay,
+                    onSelect = { i -> selectedEpoch = i?.let { today - (days.lastIndex - it) } },
+                )
             }
         }
 
-        // A setup step that is not urgent (page filtering never set up) comes after the numbers.
-        if (setupRow != null && !setupRow.warn) item(key = "setup-row") { SetupRowCard(setupRow) }
+        item(key = "shortcuts") {
+            val stackShortcut = LocalDensity.current.fontScale > 1.5f
+            val dnsLabel = Upstreams.shortLabel(s.upstream, s.customUpstream)
+            Group(Modifier.padding(top = 16.dp), dividerStart = IconRowText) {
+                row {
+                    val age = homeListsDetail(meta, inUse)
+                    ListRow(
+                        "Filter lists",
+                        detail = if (stackShortcut) "$activeLists active, ${age.replaceFirstChar { it.lowercase() }}" else age,
+                        leading = { RowIcon(AdIcons.Lists) },
+                        onClick = openFilters,
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            if (!stackShortcut) {
+                                ValueText("$activeLists active")
+                                Spacer(Modifier.width(4.dp))
+                            }
+                            Chevron()
+                        }
+                    }
+                }
+                row {
+                    val dnsNote = if (Upstreams.customInvalid(s.upstream, s.customUpstream)) Upstreams.INVALID_CUSTOM_NOTE else null
+                    ListRow(
+                        "DNS server",
+                        detail = dnsNote ?: if (stackShortcut) dnsLabel else null,
+                        detailColor = if (dnsNote != null) p.warn else p.muted,
+                        leading = { RowIcon(AdIcons.Dns) },
+                        onClick = { dnsSheet = true },
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            if (!stackShortcut) {
+                                ValueText(dnsLabel)
+                                Spacer(Modifier.width(4.dp))
+                            }
+                            Chevron()
+                        }
+                    }
+                }
+                row {
+                    val excludedList = remember(s.excludedApps) { s.excludedApps.sorted() }
+                    ListRow(
+                        "Excluded apps",
+                        detail = if (stackShortcut && excludedList.isEmpty()) "None" else null,
+                        leading = { RowIcon(AdIcons.Apps) },
+                        onClick = { open(Sub.APPS) },
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            if (excludedList.isEmpty()) {
+                                if (!stackShortcut) ValueText("None")
+                            } else {
+                                excludedList.take(2).forEach { pkg ->
+                                    val icon = remember(iconVersion, pkg) { vm.appIcon(pkg) }
+                                    AppIcon(icon, Modifier.size(19.dp))
+                                }
+                                if (excludedList.size > 2) {
+                                    Text("+${excludedList.size - 2}", style = Type.small, color = p.muted)
+                                }
+                            }
+                            Chevron()
+                        }
+                    }
+                }
+            }
+        }
 
         if (stats.topBlocked.isNotEmpty()) {
-            item(key = "top-label") { SectionHeading("Top blocked today") }
+            // Room above it: the first fold ends under the shortcuts, the top lists a scroll below.
+            item(key = "top-label") { SectionHeading("Top blocked today", Modifier.padding(top = 14.dp)) }
             groupItems(stats.topBlocked.take(8), key = { "b" + it.first }) { (name, n) ->
                 CountRow(name, fmt(n)) {
                     vm.openLogFilter(query = name)
@@ -320,7 +426,7 @@ fun HomeScreen(
         val apps = stats.apps.filter { it.blocked > 0 }.sortedByDescending { it.blocked }.take(6)
         if (apps.isNotEmpty()) {
             item(key = "apps-label") { SectionHeading("Top apps") }
-            groupItems(apps, key = { "a" + it.uid }) { a ->
+            groupItems(apps, key = { "a" + it.uid }, dividerStart = AppRowText) { a ->
                 val icon = remember(iconVersion, a.uid) { vm.appIconForUid(a.uid) }
                 CountRow(appName(labels, a.uid), "${fmt(a.blocked)} of ${fmt(a.queries)}", leading = { AppIcon(icon) }) {
                     vm.openLogFilter(appUid = a.uid)
@@ -328,41 +434,31 @@ fun HomeScreen(
                 }
             }
         }
-
-        item(key = "setup") {
-            SectionHeading("DNS and filters")
-            Group {
-                // The resolver is chosen in Settings; the rules come from the lists on Filters (the
-                // count adds page rules while they are in use).
-                row { ListRow("DNS server", onClick = openSettings) { ValueText(Upstreams.label(s.upstream, s.customUpstream)) } }
-                val rules = activeRuleCount(meta, HttpsConfig.available, s.httpsFiltering, caInstalled != false)
-                row { ListRow("Rules", rulesDetail(rulesAge(meta)), onClick = openFilters) { ValueText(fmt(rules)) } }
-            }
-        }
     }
 
     val refused by vm.vpnRefused.collectAsStateWithLifecycle()
     if (refused) {
-        AdDialog(
+        AdSheet(
             "VPN not allowed",
             onDismiss = { vm.vpnRefused.value = false },
-            text = "The VPN permission was not given. If another app is the Always-on VPN, turn it off in VPN settings.",
+            text = "Allow the VPN connection to start protection. If another VPN is always on, check VPN settings.",
             confirm = "VPN settings",
             dismiss = "Close",
             onConfirm = {
                 vm.vpnRefused.value = false
-                runCatching { ctx.startActivity(Intent(android.provider.Settings.ACTION_VPN_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) }
+                runCatching { ctx.startActivity(Intent(AndroidSettings.ACTION_VPN_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) }
             },
         )
     }
 
     if (offDialog) {
-        AdDialog(
+        AdSheet(
             "Turn off protection?",
             onDismiss = { offDialog = false },
-            text = "Ads and trackers get through until you turn it back on.",
+            text = "Filtering stops until you turn protection back on.",
             confirm = "Turn off",
             destructive = true,
+            dismiss = "Cancel",
             onConfirm = {
                 offDialog = false
                 Haptics.toggle(view, false)
@@ -371,8 +467,20 @@ fun HomeScreen(
         )
     }
 
+    if (dnsSheet) {
+        DnsServerSheet(
+            vm = vm,
+            onDismiss = { dnsSheet = false },
+            onAdvanced = {
+                dnsSheet = false
+                open(Sub.DNS_OPTIONS)
+            },
+        )
+    }
+
     if (pauseSheet) {
         PauseSheet(
+            note = pauseSheetNote(s.ipv4Only),
             onDismiss = { pauseSheet = false },
             onSelect = { minutes ->
                 pauseSheet = false
@@ -384,107 +492,67 @@ fun HomeScreen(
 }
 
 private fun openPrivateDnsSettings(ctx: Context) {
-    val wireless = Intent(android.provider.Settings.ACTION_WIRELESS_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-    val fallback = Intent(android.provider.Settings.ACTION_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+    val wireless = Intent(AndroidSettings.ACTION_WIRELESS_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+    val fallback = Intent(AndroidSettings.ACTION_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
     runCatching { ctx.startActivity(wireless) }.onFailure { runCatching { ctx.startActivity(fallback) } }
 }
 
-/** On the status card's tint: the card colour in Light, where the tint and the pill colour are one. */
-@Composable
-private fun onTone() = LocalPalette.current.let { if (it.dark) it.surfaceHigh else it.surface }
+private val HeroButtonHeight = 38.dp
+private val MascotHeight = 176.dp
 
-/** The status card's buttons: a little taller than the app's other buttons. */
-private val ActionHeight = 52.dp
-
-/** Pause, the wide button beside the power icon on the status card. */
-@Composable
-private fun PauseButton(modifier: Modifier = Modifier, onClick: () -> Unit) {
-    val p = LocalPalette.current
-    Box(
-        modifier
-            .heightIn(min = ActionHeight)
-            .clip(CircleShape)
-            .background(onTone())
-            .clickable(role = Role.Button, onClick = onClick)
-            .padding(horizontal = 22.dp),
-        contentAlignment = Alignment.Center,
-    ) {
-        Text("Pause", style = Type.bodyStrong, color = p.text)
-    }
-}
-
-/** Turn off, beside the pause or resume button: round, its name for TalkBack. */
+/** Compact neutral Turn off button beside Pause/Resume: 38 dp circle, 48 dp touch target. */
 @Composable
 private fun OffButton(modifier: Modifier = Modifier, onClick: () -> Unit) {
     val p = LocalPalette.current
+    val fill = if (p.dark) p.surfaceHigh else p.surface
     // Asks first: a mis-tap would leave protection off.
     Box(
         modifier
-            .size(ActionHeight)
+            .minimumInteractiveComponentSize()
+            .size(HeroButtonHeight)
             .clip(CircleShape)
-            .background(onTone())
+            .background(fill)
+            .border(1.dp, p.edge, CircleShape)
             .clickable(role = Role.Button, onClick = onClick)
             .semantics { contentDescription = "Turn off" },
         contentAlignment = Alignment.Center,
     ) {
-        Icon(AdIcons.Power, null, tint = p.text, modifier = Modifier.size(20.dp))
+        Icon(AdIcons.Power, null, tint = p.text, modifier = Modifier.size(18.dp))
     }
 }
 
 /** In-app pause choices as plain tappable rows: one tap pauses. */
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun PauseSheet(onDismiss: () -> Unit, onSelect: (Int) -> Unit) {
+private fun PauseSheet(note: String?, onDismiss: () -> Unit, onSelect: (Int) -> Unit) {
     val p = LocalPalette.current
-    ModalBottomSheet(onDismissRequest = onDismiss, containerColor = p.surface, dragHandle = null) {
-        Column(Modifier.verticalScroll(rememberScrollState()).padding(top = 20.dp, bottom = 16.dp).navigationBarsPadding()) {
-            Text(
-                "Pause protection",
-                style = Type.dialogTitle,
-                color = p.text,
-                modifier = Modifier.padding(horizontal = Gutter + 4.dp, vertical = 4.dp),
-            )
-            Spacer(Modifier.height(8.dp))
-            PAUSE_CHOICES.forEach { choice ->
-                Row(
-                    Modifier
-                        .fillMaxWidth()
-                        .clickable(role = Role.Button) { onSelect(choice.minutes) }
-                        .heightIn(min = 52.dp)
-                        .padding(horizontal = Gutter + 4.dp, vertical = 14.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Text(choice.label, style = Type.body, color = p.text)
-                }
-            }
+    var now by remember { mutableStateOf(System.currentTimeMillis()) }
+    LaunchedEffect(Unit) {
+        while (true) {
+            delay(15_000L)
+            now = System.currentTimeMillis()
+        }
+    }
+    AdSheet("Pause protection", onDismiss = onDismiss) {
+        PAUSE_CHOICES.forEachIndexed { idx, choice ->
+            if (idx > 0) Box(Modifier.fillMaxWidth().height(1.dp).background(p.line))
+            SheetRow(
+                choice.label,
+                value = if (choice.minutes > 0) hm(now + choice.minutes * 60_000L) else null,
+            ) { onSelect(choice.minutes) }
+        }
+        if (note != null) {
+            Spacer(Modifier.height(10.dp))
+            Text(note, style = Type.small, color = p.muted)
         }
     }
 }
 
-/** A problem in the status card, one tap from where it is fixed. */
-@Composable
-private fun WarningRow(text: String, onClick: () -> Unit) {
-    val p = LocalPalette.current
-    Row(
-        Modifier
-            .fillMaxWidth()
-            .clip(RoundedCornerShape(Corners.outer))
-            .background(onTone())
-            .clickable(role = Role.Button, onClick = onClick)
-            .heightIn(min = 52.dp)
-            .padding(horizontal = 16.dp, vertical = 12.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        Icon(AdIcons.Warn, null, tint = p.warn, modifier = Modifier.size(20.dp))
-        Spacer(Modifier.width(12.dp))
-        Text(text, style = Type.body, color = p.text, modifier = Modifier.weight(1f))
-        Spacer(Modifier.width(8.dp))
-        Chevron()
-    }
-}
+/** The pause sheet's quiet line while IPv4-only answers are on: a network workaround, not a filter, so a pause leaves it on. */
+internal fun pauseSheetNote(ipv4Only: Boolean): String? = if (ipv4Only) "IPv4-only answers stay on" else null
 
 /**
- * One row of a top list: name and count; a tap opens the Log filtered to it.
+ * One row of a top list: name and count; a tap opens the Log filtered to it. Stacks the count
+ * beneath the name at large font scales (>= 150 %) so app names are never crushed.
  */
 @Composable
 private fun CountRow(
@@ -494,51 +562,71 @@ private fun CountRow(
     onClick: (() -> Unit)? = null,
 ) {
     val p = LocalPalette.current
-    Column(
+    val stack = LocalDensity.current.fontScale > 1.5f
+    Row(
         Modifier
             .fillMaxWidth()
             .then(if (onClick != null) Modifier.clickable(role = Role.Button, onClick = onClick) else Modifier)
+            .heightIn(min = 52.dp)
             .padding(horizontal = 16.dp, vertical = 12.dp),
+        verticalAlignment = Alignment.CenterVertically,
     ) {
-        Row(Modifier.heightIn(min = 28.dp), verticalAlignment = Alignment.CenterVertically) {
-            if (leading != null) {
-                leading()
-                Spacer(Modifier.width(12.dp))
+        if (leading != null) {
+            leading()
+            Spacer(Modifier.width(14.dp))
+        }
+        Column(Modifier.weight(1f)) {
+            Text(name, style = Type.body, color = p.text, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            if (stack) {
+                Spacer(Modifier.height(2.dp))
+                Text(value, style = Type.number, color = p.muted, maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
-            Text(name, style = Type.body, color = p.text, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+        }
+        if (!stack) {
             Spacer(Modifier.width(12.dp))
-            Text(value, style = Type.number, color = p.muted)
-            if (onClick != null) {
-                Spacer(Modifier.width(4.dp))
-                Chevron()
-            }
+            Text(value, style = Type.number, color = p.muted, maxLines = 1)
+        }
+        if (onClick != null) {
+            Spacer(Modifier.width(4.dp))
+            Chevron()
         }
     }
 }
 
-private val dayFormat = SimpleDateFormat("d MMM", Locale.US).apply { timeZone = TimeZone.getTimeZone("UTC") }
+/** Weekday names under the week chart, always English to match "Today". */
+private val weekdayFormat = DateTimeFormatter.ofPattern("EEE", Locale.US)
+private val weekdayLetter = DateTimeFormatter.ofPattern("EEEEE", Locale.US)
+private val fullWeekdayFormat = DateTimeFormatter.ofPattern("EEEE", Locale.US)
 
-/** Weekday names under the week chart, in the phone's language ("Mon"); days are UTC day numbers. */
-private val weekdayFormat = SimpleDateFormat("EEE", Locale.getDefault()).apply { timeZone = TimeZone.getTimeZone("UTC") }
-private val weekdayLetter = SimpleDateFormat("EEEEE", Locale.getDefault()).apply { timeZone = TimeZone.getTimeZone("UTC") }
+internal fun weekDayLabel(epochDay: Long, isToday: Boolean, narrow: Boolean): String = when {
+    narrow -> LocalDate.ofEpochDay(epochDay).format(weekdayLetter)
+    isToday -> "Today"
+    else -> LocalDate.ofEpochDay(epochDay).format(weekdayFormat)
+}
+
+internal fun blockedDayCaption(selectedIndex: Int, lastIndex: Int, todayEpochDay: Long): String =
+    if (selectedIndex == lastIndex) "Requests blocked today"
+    else "Requests blocked on ${LocalDate.ofEpochDay(todayEpochDay - (lastIndex - selectedIndex)).format(fullWeekdayFormat)}"
+
+/** How many visible filter lists are enabled for this install. */
+internal fun activeListCount(s: Settings, pagesActive: Boolean, device: Device = Device.current()): Int {
+    val dns = FilterCatalog.enabledDns(s, device)
+    val web = if (pagesActive) FilterCatalog.enabledWeb(s, device) else emptyList()
+    return (dns + web).count(FilterUpdater::isVisible)
+}
 
 /**
- * The last seven days as labelled bars: past days in a softer accent, today in the blocked colour,
- * the count of the day shown above its bar (today's unless a bar is tapped), days without data an
- * empty track. The bars rise from the base when the chart first shows.
+ * The last seven days as quiet bars: past days in the neutral chart grey, the chosen day (today
+ * by default) in Signal Teal with only its count above it, and a baseline hairline above the day
+ * labels. The bars rise from the baseline when the chart first shows. A week without a block keeps
+ * the same footprint: the baseline, the day labels and one quiet line where the bars would be.
+ * Each day is its own element for TalkBack (its date, its count, whether it is chosen).
  */
 @Composable
-private fun WeekChart(stats: Stats) {
+private fun WeekChart(days: List<DayStat?>, today: Long, selected: Int?, onSelect: (Int?) -> Unit) {
     val p = LocalPalette.current
     val view = LocalView.current
-    val now = System.currentTimeMillis()
-    val today = if (stats.day > 0) stats.day else Math.floorDiv(now + TimeZone.getDefault().getOffset(now), 86_400_000L)
-    // No day recorded yet (protection never ran): seven empty tracks, "no data yet", not a Today of
-    // 0; [today] only names the weekdays under them.
-    val days = remember(stats.history, stats.day, stats.queries, stats.blocked) {
-        app.aduster.ui.historySlots(stats.history, DayStat(stats.day, stats.queries, stats.blocked), WEEK)
-    }
-    var selected by remember { mutableStateOf<Int?>(null) }
+    val empty = days.all { (it?.blocked ?: 0L) == 0L }
     var grown by rememberSaveable { mutableStateOf(false) }
     val appear = remember { Animatable(if (grown) 1f else 0f) }
     LaunchedEffect(Unit) {
@@ -548,103 +636,111 @@ private fun WeekChart(stats: Stats) {
         }
     }
     val max = days.maxOf { it?.blocked ?: 0L }.coerceAtLeast(1L)
-    val shown = selected ?: days.lastIndex
-    // One letter per day where "Today" does not fit its bar: a large font, or a narrow phone
-    // (360 dp at 130 % cut it to "Toda").
-    val density = androidx.compose.ui.platform.LocalDensity.current
-    val measurer = androidx.compose.ui.text.rememberTextMeasurer()
+    val shown = selected?.coerceIn(0, days.lastIndex) ?: days.lastIndex
+    val density = LocalDensity.current
+    val measurer = rememberTextMeasurer()
     val todayPx = remember(density.fontScale) { measurer.measure("Today", Type.small).size.width }
-    var rowPx by remember { androidx.compose.runtime.mutableIntStateOf(0) }
-    val columnPx = if (rowPx == 0) Int.MAX_VALUE else (rowPx - with(density) { 60.dp.roundToPx() }) / 7
+    var rowPx by remember { mutableIntStateOf(0) }
+    val columnPx = if (rowPx == 0) Int.MAX_VALUE else (rowPx - with(density) { 48.dp.roundToPx() }) / 7
     val narrow = density.fontScale > 1.3f || todayPx > columnPx
-    Row(
-        // One summary for TalkBack: the bars on their own read as bare day letters, too small to touch.
-        Modifier
-            .fillMaxWidth()
-            .onSizeChanged { rowPx = it.width }
-            .clearAndSetSemantics { contentDescription = weekDescription(days) },
-        horizontalArrangement = Arrangement.spacedBy(10.dp),
-    ) {
-        days.forEachIndexed { i, d ->
-            val isToday = i == days.lastIndex
-            Column(
-                Modifier
-                    .weight(1f)
-                    .clickable(interactionSource = remember { androidx.compose.foundation.interaction.MutableInteractionSource() }, indication = null) {
-                        selected = if (selected == i || d == null) null else i
-                        if (selected != null) Haptics.tick(view)
-                    },
-                horizontalAlignment = Alignment.CenterHorizontally,
-            ) {
-                // Centred over its bar. Only a count wider than its bar (a large font, a big
-                // number) reaches past it: then the first bar's grows to the right and today's,
-                // at the right edge, to the left, so neither leaves the card. (Moved by the font
-                // size alone, a short count sat at the bar's edge.)
-                val count = if (i == shown && d != null) fmt(d.blocked) else ""
-                val wide = count.isNotEmpty() && measurer.measure(count, Type.number).size.width > columnPx
-                val align = when {
-                    wide && isToday -> Alignment.End
-                    wide && i == 0 -> Alignment.Start
-                    else -> Alignment.CenterHorizontally
+    Box(Modifier.fillMaxWidth().padding(horizontal = Gutter)) {
+        Row(
+            Modifier
+                .fillMaxWidth()
+                .onSizeChanged { rowPx = it.width },
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            days.forEachIndexed { i, d ->
+                val isToday = i == days.lastIndex
+                val active = i == shown && !empty
+                val epochDay = today - (days.lastIndex - i)
+                val choose = {
+                    val next = if (selected == i || isToday || d == null) null else i
+                    onSelect(next)
+                    if (next != null) Haptics.tick(view)
                 }
-                Text(
-                    count,
-                    style = Type.number,
-                    color = if (isToday) p.blocked else p.text,
-                    maxLines = 1,
-                    softWrap = false,
-                    modifier = Modifier.fillMaxWidth().wrapContentWidth(align, unbounded = true),
-                )
-                Spacer(Modifier.height(4.dp))
-                Canvas(Modifier.fillMaxWidth().height(WeekChartHeight)) {
-                    val r = CornerRadius(8.dp.toPx(), 8.dp.toPx())
-                    drawRoundRect(p.surfaceHigh.copy(alpha = 0.45f), cornerRadius = r)
-                    if (d == null) return@Canvas
-                    // Left to right, each bar a little after the one before.
-                    val grow = ((appear.value - i / 7f * 0.4f) / 0.6f).coerceIn(0f, 1f)
-                    val h = (d.blocked.toFloat() / max * size.height * grow).coerceAtLeast(6.dp.toPx())
-                    val color = when {
-                        isToday -> p.blocked
-                        i == selected -> p.text
-                        else -> p.pastBar()
+                Column(
+                    Modifier
+                        .weight(1f)
+                        .clickable(
+                            enabled = !empty,
+                            interactionSource = remember { MutableInteractionSource() },
+                            indication = null,
+                        ) { choose() }
+                        .clearAndSetSemantics {
+                            contentDescription = dayDescription(epochDay, isToday, d, active && selected != null)
+                            if (!empty && d != null) {
+                                role = Role.Button
+                                onClick { choose(); true }
+                            }
+                        },
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                ) {
+                    if (!empty) {
+                        val count = if (active && d != null) fmt(d.blocked) else ""
+                        val wide = count.isNotEmpty() && measurer.measure(count, Type.small).size.width > columnPx
+                        val align = when {
+                            wide && isToday -> Alignment.End
+                            wide && i == 0 -> Alignment.Start
+                            else -> Alignment.CenterHorizontally
+                        }
+                        Text(
+                            count,
+                            style = Type.small.copy(fontWeight = FontWeight.Medium),
+                            color = p.accent,
+                            maxLines = 1,
+                            softWrap = false,
+                            modifier = Modifier.fillMaxWidth().wrapContentWidth(align, unbounded = true),
+                        )
+                        Spacer(Modifier.height(4.dp))
                     }
-                    drawRoundRect(color, Offset(0f, size.height - h), Size(size.width, h), r)
+                    Canvas(Modifier.fillMaxWidth().height(if (empty) EmptyWeekChartHeight else WeekChartHeight)) {
+                        val baseH = 1.dp.toPx()
+                        val plotH = size.height - baseH
+                        val fraction = d?.let { barFraction(it.blocked, max) } ?: 0f
+                        // A day without a block has no bar, only the baseline under it.
+                        if (fraction > 0f) {
+                            val grow = ((appear.value - i / 7f * 0.4f) / 0.6f).coerceIn(0f, 1f)
+                            val h = (fraction * plotH * grow).coerceAtLeast(6.dp.toPx())
+                            val barW = (size.width * 0.68f).coerceAtMost(28.dp.toPx())
+                            val left = (size.width - barW) / 2f
+                            val color = if (active) p.accent else p.pastBar()
+                            drawRoundRect(color, Offset(left, plotH - h), Size(barW, h), CornerRadius(6.dp.toPx(), 6.dp.toPx()))
+                        }
+                        drawRect(p.line, Offset(-4.dp.toPx(), plotH), Size(size.width + 8.dp.toPx(), baseH))
+                    }
+                    Spacer(Modifier.height(6.dp))
+                    Text(
+                        weekDayLabel(epochDay, isToday, narrow),
+                        style = Type.small.copy(fontWeight = if (active || (empty && isToday)) FontWeight.Medium else FontWeight.Normal),
+                        color = if (active || (empty && isToday)) p.text else p.muted,
+                        maxLines = 1,
+                        softWrap = false,
+                    )
                 }
-                Spacer(Modifier.height(6.dp))
-                val date = Date((today - (days.lastIndex - i)) * 86_400_000L)
-                Text(
-                    when {
-                        // With a large font a day name does not fit its bar: one letter each.
-                        narrow -> weekdayLetter.format(date)
-                        isToday -> "Today"
-                        else -> weekdayFormat.format(date)
-                    },
-                    style = Type.small,
-                    color = if (isToday) p.text else p.muted,
-                    maxLines = 1,
-                    softWrap = false,
-                )
             }
         }
     }
 }
 
-private const val WEEK = 7
-private val WeekChartHeight = 112.dp
+/** A bar's height as a share of the chart: none for a day without a block. */
+internal fun barFraction(blocked: Long, max: Long): Float = if (blocked <= 0 || max <= 0) 0f else blocked.toFloat() / max
 
-/** Screen-reader description for the week chart, counting only days with recorded stats. */
-internal fun weekDescription(days: List<DayStat?>): String {
-    val recorded = days.filterNotNull()
-    if (recorded.isEmpty()) return "Blocked per day: no data yet"
-    val total = recorded.sumOf { it.blocked }
-    val today = days.last()?.blocked ?: 0L
-    return "Blocked in the last ${counted(recorded.size, "day")}: ${fmt(total)}, today ${fmt(today)}"
+/** One day of the week chart for TalkBack: "Monday, 12 blocked, selected". */
+internal fun dayDescription(epochDay: Long, isToday: Boolean, d: DayStat?, selected: Boolean): String {
+    val name = if (isToday) "Today" else LocalDate.ofEpochDay(epochDay).format(fullWeekdayFormat)
+    val what = if (d == null) "no data" else "${fmt(d.blocked)} blocked"
+    return listOfNotNull(name, what, if (selected) "selected" else null).joinToString(", ")
 }
 
+private const val WEEK = 7
+private val WeekChartHeight = 84.dp
+private val EmptyWeekChartHeight = 20.dp
+
 /**
- * This week against the one before, for the badge beside "Blocked today" ("+18% vs last week"):
+ * This week against the one before, for TalkBack on today's blocked count ("+18% vs last week"):
  * [days] are the last 14 days, oldest first. Null until the earlier week is a whole week (every
- * day recorded) with something blocked: a few hours of it would compare with nothing.
+ * day recorded) with something blocked.
  */
 internal fun weekTrend(days: List<DayStat?>): String? {
     if (days.size < 2 * WEEK) return null
@@ -660,25 +756,16 @@ internal fun weekTrend(days: List<DayStat?>): String? {
     }
 }
 
-/** Shown on the status card until protection has run once: what Android's VPN prompt means. */
+/** Shown until protection has run once: what Android's VPN prompt means. */
 @Composable
 private fun FirstRunNote() {
     val p = LocalPalette.current
     Row(
-        Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp)).background(onTone()).padding(14.dp),
+        Modifier.fillMaxWidth(),
         horizontalArrangement = Arrangement.spacedBy(14.dp),
+        verticalAlignment = Alignment.Top,
     ) {
-        // A phone outline in an accent disc.
-        Canvas(Modifier.size(38.dp)) {
-            drawCircle(p.accent)
-            val w = 12.dp.toPx()
-            val h = 19.dp.toPx()
-            val stroke = 2.2.dp.toPx()
-            val tl = Offset((size.width - w) / 2, (size.height - h) / 2)
-            drawRoundRect(p.onAccent, tl, Size(w, h), CornerRadius(3.dp.toPx()), style = androidx.compose.ui.graphics.drawscope.Stroke(stroke))
-            val y = tl.y + h - 4.dp.toPx()
-            drawLine(p.onAccent, Offset(center.x - 2.dp.toPx(), y), Offset(center.x + 2.dp.toPx(), y), stroke, androidx.compose.ui.graphics.StrokeCap.Round)
-        }
+        RowIcon(AdIcons.Phone)
         Column(Modifier.weight(1f)) {
             Text(FIRST_RUN_TITLE, style = Type.bodyStrong, color = p.text)
             Spacer(Modifier.height(2.dp))
@@ -687,11 +774,11 @@ private fun FirstRunNote() {
     }
 }
 
-internal const val FIRST_RUN_TITLE = "Everything stays on this phone"
+internal const val FIRST_RUN_TITLE = "Filtering stays on this phone"
 
-/** The first-run note's line on Android's VPN permission prompt. */
+/** The first-run note's line on Android's two prompts at the first Turn on: notifications, then the VPN. */
 internal const val FIRST_RUN_VPN_NOTE =
-    "Android will ask to allow a VPN connection. That is how Aduster filters, and nothing is sent anywhere."
+    "Android asks for notification and local VPN permission to filter DNS locally."
 
 /** One pause choice in the in-app pause sheet ([minutes] 0 means until you resume). */
 internal data class PauseChoice(val label: String, val minutes: Int)
@@ -703,76 +790,46 @@ internal val PAUSE_CHOICES = listOf(
     PauseChoice("Until you resume", 0),
 )
 
-/** State word on Home's status card. */
+/** State word on Home's hero header. */
 internal fun stateTitle(state: Protection): String = when (state) {
     Protection.PAUSED -> "Paused"
     Protection.ON -> "Protected"
     Protection.OFF -> "Off"
 }
 
-/** One line under the protection state: what is active, or when a pause ends. */
-internal fun statusDetail(state: Protection, httpsActive: Boolean, pausedUntil: Long, unknown: Boolean = false): String? = when (state) {
-    Protection.PAUSED -> if (pausedUntil == Long.MAX_VALUE) "Until you resume" else "Until ${hm(pausedUntil)}"
-    Protection.ON -> if (unknown) null else if (httpsActive) "DNS and browser pages" else "DNS only"
-    Protection.OFF -> "Not filtering"
+/** Detail line shown under Home's hero title while paused; null when active or off. */
+internal fun statusDetail(state: Protection, pausedUntil: Long): String? = when (state) {
+    Protection.PAUSED -> if (pausedUntil == Long.MAX_VALUE) "Until you resume" else "Resumes at ${hm(pausedUntil)}"
+    Protection.ON, Protection.OFF -> null
 }
 
 /**
  * Protection has never run on this install: off, an empty timeline and no lookup ever counted
  * ([Stats.day] is today's date even then, so it says nothing about a first run).
  */
-internal fun isFirstRun(running: Boolean, stats: Stats, timeline: List<app.aduster.vpn.Timeline.Entry>): Boolean =
+internal fun isFirstRun(running: Boolean, stats: Stats, timeline: List<Timeline.Entry>): Boolean =
     !running && timeline.isEmpty() && stats.queries == 0L && stats.history.none { it.queries > 0 }
 
-/** Where the Setup row on Home leads. */
-internal enum class SetupFix { PRIVATE_DNS, HTTPS }
-
-internal data class SetupRow(val title: String, val detail: String, val fix: SetupFix, val warn: Boolean)
-
 /**
- * Optional Setup row on Home: strict Private DNS (bypasses DNS filtering, takes priority) or
- * page filtering when this build includes it and it was never set up. Null when neither applies.
+ * Home's Filter lists line, matching Filters' header: "Update failed" when every list in use
+ * ([inUse]) failed its last download, "Updated" when the last check brought a new version,
+ * "Checked" when it found nothing new; before the first check, when the rules were built.
  */
-internal fun homeSetupRow(
-    privateDnsStrict: Boolean,
-    httpsAvailable: Boolean,
-    httpsOn: Boolean,
-    caInstalled: Boolean,
-): SetupRow? = when {
-    privateDnsStrict -> SetupRow(
-        title = "Setup",
-        detail = "Private DNS is set to a strict hostname and bypasses filtering",
-        fix = SetupFix.PRIVATE_DNS,
-        warn = true,
-    )
-    httpsAvailable && !httpsOn && !caInstalled -> SetupRow(
-        title = "Setup",
-        detail = "Set up page filtering in browsers",
-        fix = SetupFix.HTTPS,
-        warn = false,
-    )
-    else -> null
+internal fun homeListsDetail(meta: FilterMeta, inUse: List<String>, now: Long = System.currentTimeMillis()): String {
+    if (meta.lastRun <= 0) return rulesDetail(meta.compiledAt, now)
+    val failed = FilterUpdater.failedOf(meta, inUse)
+    if (inUse.isNotEmpty() && failed >= inUse.size) return "Update failed"
+    return if (listsNothingNew(meta, inUse)) "Checked ${ago(meta.lastRun, now)}" else "Updated ${ago(meta.lastRun, now)}"
 }
 
-/** Detail line under Home's Rules row. */
+/** Detail line under Home's Filter lists row before the first update check. */
 internal fun rulesDetail(ageMs: Long, now: Long = System.currentTimeMillis()): String =
     if (ageMs <= 0) "Not updated yet" else "Updated ${ago(ageMs, now)}"
 
-/**
- * The line under today's share bar, in everyday words: the share of the apps' requests (DNS
- * lookups) blocked and, with the page engine, what was blocked inside browser pages besides. The
- * blocked requests and the page blocks add up to "Blocked today"; allowed page requests are never
- * counted, so no share is given for them.
- */
-internal fun requestShare(stats: Stats, pages: Boolean): String {
-    val base = "${percent(stats.dnsRatio)} of ${counted(stats.dnsQueries, "request")}"
-    return if (pages && stats.blockedInBrowsers > 0) "$base, plus ${fmt(stats.blockedInBrowsers)} in browser pages" else base
-}
-
-/** Why browser pages are not filtered, from `Stats.httpsState`, as the status card says it. */
+/** Why browser pages are not filtered, from `Stats.httpsState`. */
 internal fun httpsProblem(state: String): String = when (state) {
-    "unavailable" -> "No page filtering in this build"
-    "no_browser" -> "No browser found"
+    "unavailable" -> "Not in this build"
+    "no_browser" -> "No browsers installed"
     "ca_missing" -> "Certificate not installed"
     "ca_untrusted" -> "Certificate not trusted"
     "ca_key_unreadable" -> "Certificate unreadable"
@@ -785,20 +842,17 @@ internal fun httpsProblem(state: String): String = when (state) {
  * Why protection is off when the user did not turn it off (another VPN took over, the engine
  * failed, the process ended), from the protection timeline, newest last; null otherwise.
  */
-internal fun stopNote(entries: List<app.aduster.vpn.Timeline.Entry>, now: Long = System.currentTimeMillis()): String? {
+internal fun stopNote(entries: List<Timeline.Entry>, now: Long = System.currentTimeMillis()): String? {
     val last = entries.lastOrNull() ?: return null
-    if (last.event != app.aduster.vpn.Timeline.STOPPED) return null
-    // Turned off in the app; entries from before codes existed by their text.
+    if (last.event != Timeline.STOPPED) return null
+    // Turned off in the app; entries from before codes existed match by their text.
     if (last.code == "user_off" || (last.code == null && last.reason == "turned off in the app")) return null
     val why = last.reason?.takeIf { it.isNotBlank() } ?: return "Stopped ${ago(last.time, now)}"
     return "Stopped ${ago(last.time, now)}: $why"
 }
 
-/** When the rules were last checked for updates (as Filters says), else when they were built. */
-internal fun rulesAge(meta: app.aduster.filters.FilterMeta): Long = if (meta.lastRun > 0) meta.lastRun else meta.compiledAt
-
-/** Where a problem on Home is fixed. */
-internal enum class Fix { HTTPS, DIAGNOSTICS, VPN_SETTINGS, RELEASE }
+/** Where a warning on Home leads. */
+internal enum class Fix { HTTPS, DIAGNOSTICS, PRIVATE_DNS, VPN_SETTINGS, RELEASE }
 
 /** Where the official release is. */
 internal const val RELEASES = "https://github.com/TheWrathRF/aduster/releases/latest"
@@ -806,17 +860,16 @@ internal const val RELEASES = "https://github.com/TheWrathRF/aduster/releases/la
 internal data class Warning(val text: String, val fix: Fix)
 
 /**
- * What stops filtering from really working, for the status card: page filtering that should run
- * but does not (with its real reason), a browser that refuses the certificate (DNS filtering
- * only, said by name), and system settings that go around the tunnel. Off, paused, page
- * filtering turned off and a build without the page engine are states, not problems.
+ * Actionable problems shown on Home: an altered build, page filtering that should run but cannot,
+ * a browser refusing the certificate, strict Private DNS (also detected while protection is off),
+ * and VPN lockdown.
  */
-internal fun homeWarnings(stats: Stats, httpsOn: Boolean): List<Warning> = buildList {
+internal fun homeWarnings(stats: Stats, httpsOn: Boolean, privateDnsStrict: Boolean = stats.privateDnsStrict): List<Warning> = buildList {
     if (!stats.intact) add(Warning("This copy was modified: install the official release", Fix.RELEASE))
     if (httpsOn && stats.running && !stats.httpsActive && stats.httpsState != "unavailable") {
         add(Warning(httpsProblem(stats.httpsState), if (stats.httpsState == "start_failed") Fix.DIAGNOSTICS else Fix.HTTPS))
     }
     if (stats.running && stats.httpsActive) stats.untrustedBrowsers.forEach { add(Warning("$it: certificate not trusted", Fix.HTTPS)) }
-    if (stats.privateDnsStrict) add(Warning("Private DNS bypasses protection", Fix.DIAGNOSTICS))
+    if (privateDnsStrict) add(Warning("Strict Private DNS bypasses filtering", Fix.PRIVATE_DNS))
     if (stats.lockdown) add(Warning("Block connections without VPN is on", Fix.VPN_SETTINGS))
 }

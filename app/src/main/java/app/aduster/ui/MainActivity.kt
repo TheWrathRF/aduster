@@ -18,12 +18,16 @@ import androidx.activity.viewModels
 import androidx.compose.runtime.getValue
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import app.aduster.ui.theme.AdusterTheme
+import app.aduster.ui.theme.initialTheme
 
 class MainActivity : ComponentActivity() {
     companion object {
         const val EXTRA_REQUEST_VPN = "request_vpn"
         private const val UI_PREFS = "ui"
         private const val LIGHT_WINDOW = "light_window"
+
+        internal fun lightWindowPref(ctx: android.content.Context): Boolean =
+            ctx.getSharedPreferences(UI_PREFS, MODE_PRIVATE).getBoolean(LIGHT_WINDOW, false)
     }
 
     private val vm: MainViewModel by viewModels()
@@ -40,7 +44,7 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         // The window takes the theme the app last showed before the settings are read, so a Light
         // start is light from its first frame (the settings arrive a moment later).
-        val lightWindow = getSharedPreferences(UI_PREFS, MODE_PRIVATE).getBoolean(LIGHT_WINDOW, false)
+        val lightWindow = lightWindowPref(this)
         if (lightWindow) setTheme(app.aduster.R.style.Theme_Aduster_Light)
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
@@ -48,12 +52,12 @@ class MainActivity : ComponentActivity() {
             val settings by vm.settings.collectAsStateWithLifecycle()
             val read by vm.settingsRead.collectAsStateWithLifecycle()
             // Until the stored settings are read, the theme the window opened with (the
-            // placeholder settings would draw one Black frame over a Light window).
-            val theme = if (read) settings.theme else if (lightWindow) ThemeMode.LIGHT else ThemeMode.BLACK
-            // Status and navigation bar icons follow the app's theme, not the system's: Black
-            // with a light system theme would otherwise draw dark icons on black.
+            // placeholder settings would draw one Dark frame over a Light window).
+            val theme = initialTheme(read, settings.theme, lightWindow)
+            // Status and navigation bar icons follow the app's theme, not the system's: Dark
+            // with a light system theme would otherwise draw dark icons on graphite.
             val dark = when (theme) {
-                ThemeMode.BLACK -> true
+                ThemeMode.DARK -> true
                 ThemeMode.LIGHT -> false
                 ThemeMode.SYSTEM -> isSystemInDarkTheme()
             }
@@ -85,6 +89,11 @@ class MainActivity : ComponentActivity() {
     override fun onStart() {
         super.onStart()
         vm.client.bind()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        vm.refreshCaInstalled()
     }
 
     override fun onStop() {

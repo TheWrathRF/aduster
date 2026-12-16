@@ -4,11 +4,11 @@ import app.aduster.settings.DeviceProfile
 import app.aduster.settings.Settings
 
 enum class Group(val title: String) {
-    ADS("Ads & tracking"),
+    ADS("Ads and trackers"),
     SECURITY("Security"),
     DEVICE("Device"),
-    // Shown under the "Page filtering" heading.
-    WEB("Ads & privacy"),
+    // Shown under the Browsers tab.
+    WEB("Ads and trackers"),
     WEB_REGIONAL("Regional"),
     WEB_ANNOYANCES("Annoyances"),
     CUSTOM("Custom"),

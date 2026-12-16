@@ -178,6 +178,8 @@ object HttpsConfig {
             else -> s.substringBefore(':')
         }
         s = s.removePrefix("*.").trimStart('.').trimEnd('.').lowercase()
+        // A name in its own script ("münchen.de") in the ASCII form DNS and the engine use, as Sites takes it.
+        if (s.any { it.code > 0x7F }) s = app.aduster.filters.UserRules.idnToAscii(s)?.lowercase() ?: return null
         return s.takeIf { it.isNotEmpty() && (HOST.matches(it) || isIpv6(it)) }
     }
 
@@ -203,4 +205,13 @@ object HttpsConfig {
     /** 1-based numbers of the user's lines that name no host (shown as errors). */
     fun invalidExclusionLines(text: String): List<Int> =
         text.lines().mapIndexedNotNull { i, l -> if (!isComment(l) && exclusionHost(l) == null) i + 1 else null }
+
+    /** Adds [host] to the user's never-decrypt list once (case-insensitive). */
+    fun withNeverDecrypt(exclusions: String, host: String): String =
+        if (exclusions.lines().any { it.trim().equals(host, ignoreCase = true) }) exclusions.trim()
+        else (exclusions.trim() + "\n" + host).trim()
+
+    /** Removes [host] from the user's never-decrypt list (case-insensitive, for Undo). */
+    fun withoutNeverDecrypt(exclusions: String, host: String): String =
+        exclusions.lines().filterNot { it.trim().equals(host, ignoreCase = true) }.joinToString("\n").trim()
 }

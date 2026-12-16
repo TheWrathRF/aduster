@@ -23,11 +23,12 @@ import app.aduster.R
 import app.aduster.settings.ThemeMode
 
 /**
- * A deliberately small palette, the same as www.aduster.site's: one ink scale plus one fixed
- * silver-blue accent. The accent marks what is active and the actions on offer (buttons,
- * links, tabs, progress); [blocked] marks what was blocked, in the Log; amber marks "paused"
- * and what needs a look (errors, destructive actions). [faint] is for lines and decorations
- * only: text uses [muted] or stronger (faint text is about 2.5:1, below the contrast text needs).
+ * Graphite & Signal Teal: neutral graphite (or light grey) pages with grouped cards, and one
+ * teal accent for active or selected controls (switches, the active tab underline, today's bar,
+ * primary sheet actions), save/add/clear/undo text links, and allowed rows in the Log. [blocked]
+ * marks blocked items and destructive actions; [warn] marks paused states and warnings. [line] is
+ * for hairlines only; outlined control edges use [edge] (>= 3:1) and text uses [muted] or stronger
+ * (>= 4.5:1).
  */
 @Immutable
 data class Palette(
@@ -35,19 +36,23 @@ data class Palette(
     val bg: Color,
     /** Cards, grouped rows and dialogs. */
     val surface: Color,
-    /** The selected nav pill, tonal buttons, icon circles. */
+    /** Tonal buttons, icon tiles, active chips. */
     val surfaceHigh: Color,
-    /** The tinted status card on Home. */
+    /** Home's header surface behind the robot. */
     val tone: Color,
+    /** Hairlines between rows and around cards. */
     val line: Color,
+    /** Outlined control edges (pills, chips, fields, unchecked switches). */
+    val edge: Color,
+    /** Past days' bars in Home's week chart. */
+    val chart: Color,
     val text: Color,
-    /** Section headings. */
+    /** Secondary text: details beside a value, captions. */
     val text2: Color,
     val muted: Color,
-    val faint: Color,
     val accent: Color,
     val onAccent: Color,
-    /** What was blocked: the Log's bar, tint and word. */
+    /** Blocked items and destructive actions. */
     val blocked: Color,
     val warn: Color,
 )
@@ -74,22 +79,21 @@ val GoogleSansCode = FontFamily(
 object Type {
     /** Even-width digits in the proportional face: numbers line up and keep their own punctuation. */
     private val tnum = "tnum"
-    val display = TextStyle(fontSize = 36.sp, fontFamily = GoogleSans, fontWeight = FontWeight.Medium, letterSpacing = (-0.8).sp, lineHeight = 42.sp, fontFeatureSettings = tnum)
-    /** The tabs' titles (Filters, Settings, Log). */
+    /** Home's blocked count. */
+    val hero = TextStyle(fontSize = 46.sp, fontFamily = GoogleSans, fontWeight = FontWeight.Medium, letterSpacing = (-1.6).sp, lineHeight = 50.sp, fontFeatureSettings = tnum)
+    /** Top-level tab titles (Filters, Settings, Log). */
     val screenTitle = TextStyle(fontSize = 30.sp, fontFamily = GoogleSans, fontWeight = FontWeight.Medium, letterSpacing = (-0.5).sp, lineHeight = 38.sp)
     val title = TextStyle(fontSize = 24.sp, fontFamily = GoogleSans, fontWeight = FontWeight.Medium, letterSpacing = (-0.3).sp, lineHeight = 30.sp)
     val dialogTitle = TextStyle(fontSize = 21.sp, fontFamily = GoogleSans, fontWeight = FontWeight.Medium, letterSpacing = (-0.2).sp, lineHeight = 28.sp)
-    val metric = TextStyle(fontSize = 26.sp, fontFamily = GoogleSans, fontWeight = FontWeight.Medium, letterSpacing = (-0.4).sp, lineHeight = 32.sp, fontFeatureSettings = tnum)
     val body = TextStyle(fontSize = 15.sp, fontFamily = GoogleSans, fontWeight = FontWeight.Normal, lineHeight = 21.sp)
     val bodyStrong = TextStyle(fontSize = 15.sp, fontFamily = GoogleSans, fontWeight = FontWeight.Medium, lineHeight = 21.sp)
     val small = TextStyle(fontSize = 13.sp, fontFamily = GoogleSans, fontWeight = FontWeight.Normal, lineHeight = 18.sp, fontFeatureSettings = tnum)
     /** Section headings, sentence case. */
-    val heading = TextStyle(fontSize = 14.sp, fontFamily = GoogleSans, fontWeight = FontWeight.Medium, lineHeight = 20.sp)
+    val heading = TextStyle(fontSize = 13.sp, fontFamily = GoogleSans, fontWeight = FontWeight.Medium, lineHeight = 18.sp)
     val nav = TextStyle(fontSize = 12.sp, fontFamily = GoogleSans, fontWeight = FontWeight.Normal, lineHeight = 16.sp)
     val mono = TextStyle(fontSize = 13.sp, fontFamily = GoogleSansCode, lineHeight = 19.sp)
-    val monoBody = TextStyle(fontSize = 14.sp, fontFamily = GoogleSansCode, lineHeight = 20.sp)
     val number = TextStyle(fontSize = 14.sp, fontFamily = GoogleSans, fontWeight = FontWeight.Medium, lineHeight = 20.sp, fontFeatureSettings = tnum)
-    /** A domain in the Log. */
+    /** A domain in the Log or Sites list. */
     val domain = TextStyle(fontSize = 15.sp, fontFamily = GoogleSans, fontWeight = FontWeight.Medium, lineHeight = 20.sp, fontFeatureSettings = tnum)
     /** A time of day, as in the Log's rows. */
     val time = TextStyle(fontSize = 12.sp, fontFamily = GoogleSansCode, lineHeight = 18.sp)
@@ -107,21 +111,28 @@ private val typography = Typography().let { t ->
     )
 }
 
+/**
+ * Theme to draw on frame 1 before the stored settings are read: uses the remembered window theme
+ * ([lightWindow]) until [read] is true so Light-theme installs never flash Dark.
+ */
+internal fun initialTheme(read: Boolean, stored: ThemeMode, lightWindow: Boolean): ThemeMode =
+    if (read) stored else if (lightWindow) ThemeMode.LIGHT else ThemeMode.DARK
+
 @Composable
 fun AdusterTheme(mode: ThemeMode, content: @Composable () -> Unit) {
     val dark = when (mode) {
-        ThemeMode.BLACK -> true
+        ThemeMode.DARK -> true
         ThemeMode.LIGHT -> false
         ThemeMode.SYSTEM -> isSystemInDarkTheme()
     }
-    val palette = if (dark) BlackPalette else LightPalette
+    val palette = if (dark) DarkPalette else LightPalette
     MaterialTheme(colorScheme = colorScheme(palette), typography = typography, shapes = shapes) {
         CompositionLocalProvider(LocalPalette provides palette, content = content)
     }
 }
 
 /** Dialogs (Material's extra-large shape) take the cards' corners. */
-private val shapes = Shapes(extraLarge = RoundedCornerShape(14.dp))
+private val shapes = Shapes(extraLarge = RoundedCornerShape(16.dp))
 
 /** Material's own parts (dialogs, menus, ripples, text fields) in the palette's colours, nothing from the wallpaper. */
 internal fun colorScheme(p: Palette): ColorScheme = (if (p.dark) darkColorScheme() else lightColorScheme()).copy(
@@ -131,56 +142,48 @@ internal fun colorScheme(p: Palette): ColorScheme = (if (p.dark) darkColorScheme
     background = p.bg, onBackground = p.text, surface = p.bg, onSurface = p.text, surfaceVariant = p.surfaceHigh, onSurfaceVariant = p.muted,
     surfaceTint = p.surface, inverseSurface = p.text, inverseOnSurface = p.bg,
     error = p.warn, onError = p.bg, errorContainer = p.surfaceHigh, onErrorContainer = p.warn,
-    outline = p.line, outlineVariant = p.line, scrim = Color.Black,
+    outline = p.edge, outlineVariant = p.line, scrim = Color.Black,
     surfaceBright = p.surfaceHigh, surfaceDim = p.bg, surfaceContainerLowest = p.bg, surfaceContainerLow = p.surface,
     surfaceContainer = p.surface, surfaceContainerHigh = p.surface, surfaceContainerHighest = p.surfaceHigh,
 )
 
-/**
- * Data graphics and control edges, each at least 3:1 against what it sits on (a test checks):
- * a past day's bar in Home's chart (on its track and on the card), the share bar of today's requests (on
- * its track), an unchecked switch's edge, an unselected radio button's ring.
- */
-internal fun Palette.pastBar(): Color = accent.copy(alpha = if (dark) 0.5f else 0.7f)
-internal val Palette.switchEdge: Color get() = muted
-internal val Palette.radioRing: Color get() = muted
+/** Data graphics and control edges, each at least 3:1 against its surface. */
+internal fun Palette.pastBar(): Color = chart
+internal val Palette.switchEdge: Color get() = edge
 
-/** A blocked row's background in the Log: a faint wash of [Palette.blocked] (its texts keep their contrast, a test checks). */
-internal fun Palette.blockedTint(): Color = blocked.copy(alpha = if (dark) 0.10f else 0.06f)
-
-/** Every text colour keeps at least 4.5:1 on [Palette.bg], [Palette.surface], [Palette.surfaceHigh] and [Palette.tone] (a test checks). */
-internal val BlackPalette = Palette(
+/** Every text colour keeps at least 4.5:1 on [Palette.bg], [Palette.surface], [Palette.surfaceHigh] and [Palette.tone]. */
+internal val DarkPalette = Palette(
     dark = true,
-    bg = Color.Black,
-    surface = Color(0xFF121214),
-    surfaceHigh = Color(0xFF24262D),
-    tone = Color(0xFF1A1D27),
-    line = Color(0xFF222226),
-    text = Color(0xFFEDEDEF),
-    text2 = Color(0xFFC4C4CA),
-    // The site's #8B8B93 is 4.47:1 on surfaceHigh: one step lighter.
-    muted = Color(0xFF8E8E96),
-    faint = Color(0xFF4E4E55),
-    accent = Color(0xFFC2C6D6),
-    onAccent = Color(0xFF15171D),
-    blocked = Color(0xFFEE7A70),
+    bg = Color(0xFF0E0F13),
+    surface = Color(0xFF171920),
+    surfaceHigh = Color(0xFF1E212B),
+    tone = Color(0xFF13151B),
+    line = Color(0xFF22252E),
+    edge = Color(0xFF676E82),
+    chart = Color(0xFF61687B),
+    text = Color(0xFFF1F2F5),
+    text2 = Color(0xFF9CA1AE),
+    muted = Color(0xFF828998),
+    accent = Color(0xFF5ED4C7),
+    onAccent = Color(0xFF0B1918),
+    blocked = Color(0xFFEB7B6E),
     warn = Color(0xFFFFB547),
 )
 
 internal val LightPalette = Palette(
     dark = false,
-    bg = Color(0xFFF2F2F0),
+    bg = Color(0xFFF4F5F7),
     surface = Color.White,
-    surfaceHigh = Color(0xFFE6E8EF),
-    tone = Color(0xFFE6E8EF),
-    line = Color(0xFFE2E2DD),
-    text = Color(0xFF121214),
-    text2 = Color(0xFF3C3C42),
-    muted = Color(0xFF66666E),
-    faint = Color(0xFFA5A5AC),
-    // The site's --sig-deep: its --sig is too light on a light page.
-    accent = Color(0xFF3D4766),
+    surfaceHigh = Color(0xFFF0F2F6),
+    tone = Color(0xFFEAEDF2),
+    line = Color(0xFFE4E6EC),
+    edge = Color(0xFF7B8396),
+    chart = Color(0xFF7E8699),
+    text = Color(0xFF14161B),
+    text2 = Color(0xFF525866),
+    muted = Color(0xFF5E6575),
+    accent = Color(0xFF0F766E),
     onAccent = Color.White,
-    blocked = Color(0xFFB33329),
+    blocked = Color(0xFFBF3D2F),
     warn = Color(0xFF9A5900),
 )

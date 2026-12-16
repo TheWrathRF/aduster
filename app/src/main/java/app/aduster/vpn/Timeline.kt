@@ -21,7 +21,7 @@ object Timeline {
     /**
      * [code]: a machine-readable cause, so Diagnostics never depends on the wording
      * of [reason]: stops "user_off", "revoked", "app_updated", "process_ended", "failure"; a resume
-     * "off" when turning off ended a pause.
+     * "off" when turning off ended a pause, "auto" when the pause ran out, "user" when resumed by hand.
      */
     data class Entry(val time: Long, val event: String, val reason: String?, val code: String? = null)
 

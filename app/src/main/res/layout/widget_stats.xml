@@ -33,7 +33,7 @@
             android:includeFontPadding="false"
             android:maxLines="1"
             android:text="0"
-            android:textColor="#FFEDEDEF"
+            android:textColor="#FFF1F2F5"
             android:textSize="30sp" />
 
         <LinearLayout
@@ -64,7 +64,7 @@
                 android:includeFontPadding="false"
                 android:maxLines="1"
                 android:text="Blocked today"
-                android:textColor="#FF8E8E96"
+                android:textColor="#FF828998"
                 android:textSize="12sp" />
         </LinearLayout>
     </LinearLayout>
@@ -76,7 +76,7 @@
         android:layout_height="48dp"
         android:layout_marginStart="8dp"
         android:background="@drawable/widget_button_bg"
-        android:contentDescription="Pause protection"
+        android:contentDescription="Pause protection until resumed"
         android:padding="12dp"
         android:src="@drawable/ic_stat_pause" />
 </LinearLayout>

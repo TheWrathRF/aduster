@@ -90,6 +90,8 @@ object CaManager {
         val ca = generate(ctx) ?: return null
         alias = null
         lastTrusted = null
+        // The file saved before is the old certificate's: Page filtering must not point at it.
+        ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().remove(SAVED_NAME).apply()
         return ca
     }
 

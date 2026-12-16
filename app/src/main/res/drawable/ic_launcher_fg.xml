@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!-- The Aduster mark: an "a" monogram. Ring body, stem on the right, and a slot through the
-     body (the filter) holding a bar in the app's silver-blue accent. 108-unit adaptive icon, the glyph
+     body (the filter) holding a bar in the app's Signal Teal accent. 108-unit adaptive icon, the glyph
      inside the 66-unit safe circle. -->
 <vector xmlns:android="http://schemas.android.com/apk/res/android"
     android:width="108dp"
@@ -34,7 +34,7 @@
             android:fillColor="#FFF2F2F2"
             android:pathData="M65.5,32.5a4.5,4.5 0,0 1,9 0v47.5a4.5,4.5 0,0 1,-9 0z" />
         <path
-            android:fillColor="#FFC2C6D6"
+            android:fillColor="#FF5ED4C7"
             android:pathData="M35.5,55.5h11a2.5,2.5 0,0 1,0 5h-11a2.5,2.5 0,0 1,0 -5z" />
     </group>
 </vector>

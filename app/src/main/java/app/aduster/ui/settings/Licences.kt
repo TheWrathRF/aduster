@@ -29,7 +29,7 @@ import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.unit.dp
-import app.aduster.ui.common.AdDialog
+import app.aduster.ui.common.AdSheet
 import app.aduster.ui.common.Corners
 import app.aduster.ui.common.Gutter
 import app.aduster.ui.common.Motion
@@ -59,7 +59,7 @@ fun LicencesDialog(onDismiss: () -> Unit) {
     }
     var open by rememberSaveable { mutableStateOf<String?>(null) }
 
-    AdDialog("Open-source licences", onDismiss, dismiss = "Close") {
+    AdSheet("Open-source licences", onDismiss, scrollable = false) {
         LazyColumn {
             // One card per licence, on the page colour as fields in a dialog are: its header,
             // and when open its paragraphs as items of their own.
@@ -77,7 +77,8 @@ fun LicencesDialog(onDismiss: () -> Unit) {
                         val shape = if (last) RoundedCornerShape(bottomStart = Corners.outer, bottomEnd = Corners.outer) else RectangleShape
                         Text(
                             if (last) text else text + "\n",
-                            style = Type.mono,
+                            // Licence prose reads in the text face; the code face is for rules and addresses.
+                            style = Type.small,
                             color = p.muted,
                             modifier = Modifier.fillMaxWidth().clip(shape).background(p.bg).padding(start = Gutter, end = Gutter, bottom = if (last) Gutter else 0.dp),
                         )
@@ -96,7 +97,7 @@ private fun Header(title: String, expanded: Boolean, onToggle: () -> Unit) {
     Row(
         Modifier
             .fillMaxWidth()
-            .clickable(role = Role.Button, onClickLabel = if (expanded) "Fold" else "Unfold", onClick = onToggle)
+            .clickable(role = Role.Button, onClickLabel = if (expanded) "Collapse" else "Expand", onClick = onToggle)
             .heightIn(min = 56.dp)
             .padding(horizontal = Gutter, vertical = 14.dp),
         verticalAlignment = Alignment.CenterVertically,

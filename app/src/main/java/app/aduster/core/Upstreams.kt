@@ -28,12 +28,12 @@ object Upstreams {
 
     val presets = listOf(
         SYSTEM,
-        Preset("cloudflare-doh", "Cloudflare", "DNS-over-HTTPS, 1.1.1.1", doh("https://cloudflare-dns.com/dns-query", "1.1.1.1", "1.0.0.1", "2606:4700:4700::1111")),
-        Preset("quad9-doh", "Quad9", "DNS-over-HTTPS, 9.9.9.9, malware filtering", doh("https://dns.quad9.net/dns-query", "9.9.9.9", "149.112.112.112", "2620:fe::fe")),
-        Preset("google-doh", "Google", "DNS-over-HTTPS, 8.8.8.8", doh("https://dns.google/dns-query", "8.8.8.8", "8.8.4.4", "2001:4860:4860::8888")),
-        Preset("adguard-doh", "AdGuard (unfiltered)", "DNS-over-HTTPS, 94.140.14.140", doh("https://unfiltered.adguard-dns.com/dns-query", "94.140.14.140", "94.140.14.141", "2a10:50c0::1:ff", "2a10:50c0::2:ff")),
-        Preset("cloudflare-dot", "Cloudflare", "DNS-over-TLS, 1.1.1.1", dot("one.one.one.one", "1.1.1.1", "1.0.0.1", "2606:4700:4700::1111", "2606:4700:4700::1001")),
-        Preset("quad9-dot", "Quad9", "DNS-over-TLS, 9.9.9.9, malware filtering", dot("dns.quad9.net", "9.9.9.9", "149.112.112.112", "2620:fe::fe", "2620:fe::9")),
+        Preset("cloudflare-doh", "Cloudflare", "DNS over HTTPS, 1.1.1.1", doh("https://cloudflare-dns.com/dns-query", "1.1.1.1", "1.0.0.1", "2606:4700:4700::1111")),
+        Preset("quad9-doh", "Quad9", "DNS over HTTPS, 9.9.9.9, malware filtering", doh("https://dns.quad9.net/dns-query", "9.9.9.9", "149.112.112.112", "2620:fe::fe")),
+        Preset("google-doh", "Google", "DNS over HTTPS, 8.8.8.8", doh("https://dns.google/dns-query", "8.8.8.8", "8.8.4.4", "2001:4860:4860::8888")),
+        Preset("adguard-doh", "AdGuard (unfiltered)", "DNS over HTTPS, 94.140.14.140", doh("https://unfiltered.adguard-dns.com/dns-query", "94.140.14.140", "94.140.14.141", "2a10:50c0::1:ff", "2a10:50c0::2:ff")),
+        Preset("cloudflare-dot", "Cloudflare", "DNS over TLS, 1.1.1.1", dot("one.one.one.one", "1.1.1.1", "1.0.0.1", "2606:4700:4700::1111", "2606:4700:4700::1001")),
+        Preset("quad9-dot", "Quad9", "DNS over TLS, 9.9.9.9, malware filtering", dot("dns.quad9.net", "9.9.9.9", "149.112.112.112", "2620:fe::fe", "2620:fe::9")),
         Preset("custom", "Custom", "https://… for DoH, tls://host for DoT", null),
     )
 
@@ -104,23 +104,38 @@ object Upstreams {
         }
     }
 
-    /** Distinct row name for the DNS server picker (presets name their protocol variant). */
-    fun pickerLabel(p: Preset): String {
-        val proto = when {
-            p.id.endsWith("-doh") -> "DNS-over-HTTPS"
-            p.id.endsWith("-dot") -> "DNS-over-TLS"
-            else -> return p.label
+    /**
+     * Concise DNS server name for shortcut and settings rows (e.g., "Network default", "Quad9"). A
+     * custom address that is not valid falls back to the network default: the row says that name,
+     * and [customInvalid] adds the warning line under it ([INVALID_CUSTOM_NOTE]).
+     */
+    fun shortLabel(id: String, custom: String): String {
+        val p = byId(id)
+        return when (p.id) {
+            "custom" -> if (customInvalid(id, custom)) SYSTEM.label else custom.trim()
+            "adguard-doh" -> "AdGuard DNS"
+            else -> p.label
         }
-        return if (p.label.endsWith(")")) "${p.label.removeSuffix(")")}, $proto)" else "${p.label} ($proto)"
     }
 
-    /**
-     * [label] with a line break allowed after each hyphen of a protocol name: the line breaker
-     * finds none there, and a name wider than the line is cut inside "HTTPS" ("HTTP" and "S)").
-     */
-    fun wrappable(label: String): String = label.replace("DNS-over-", "DNS-\u200Bover-\u200B")
+    /** The chosen custom address is not valid: the network default answers instead. */
+    fun customInvalid(id: String, custom: String): Boolean = byId(id).id == "custom" && json(id, custom) == SYSTEM.json
 
-    /** Row detail for the DNS server picker, omitting the protocol already in [pickerLabel]. */
-    fun pickerDetail(p: Preset): String =
-        if (p.id.endsWith("-doh") || p.id.endsWith("-dot")) p.detail.substringAfter(", ") else p.detail
+    const val INVALID_CUSTOM_NOTE = "Invalid custom address, using network default"
+
+    /** Clean title for each preset inside the DNS server picker sheet. */
+    fun sheetTitle(p: Preset): String = when {
+        p.id == "adguard-doh" -> "AdGuard DNS"
+        p.id.endsWith("-dot") -> "${p.label} (DoT)"
+        else -> p.label
+    }
+
+    /** Clean protocol subtitle for each preset inside the DNS server picker sheet. */
+    fun sheetDetail(p: Preset): String = when {
+        p.id == "system" -> "Plain DNS from your Wi-Fi or carrier"
+        p.id == "adguard-doh" -> "DNS over HTTPS, unfiltered"
+        p.id.endsWith("-doh") -> "DNS over HTTPS"
+        p.id.endsWith("-dot") -> "DNS over TLS"
+        else -> "DoH or DoT address"
+    }
 }

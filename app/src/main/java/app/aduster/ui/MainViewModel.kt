@@ -145,6 +145,9 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     /** The log was read from the core at least once (until then an empty log means "not yet"). */
     val logRead: StateFlow<Boolean> = _logRead
+    private val _logClearVersion = MutableStateFlow(0)
+    /** Bumped each time the log is cleared (from Log or Settings) so scroll/new-row state resets. */
+    val logClearVersion: StateFlow<Int> = _logClearVersion
     private var logSeq = 0L
     /** The core connection and its process start the log was last read from (restart marker). */
     private var logCore: app.aduster.ICore? = null
@@ -156,9 +159,34 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     private val _browsers = MutableStateFlow<List<app.aduster.https.Browser>>(emptyList())
     val browsers: StateFlow<List<app.aduster.https.Browser>> = _browsers
 
+    /** The installed browsers were looked up once (until then an empty list is not "none installed"). */
+    private val _browsersRead = MutableStateFlow(false)
+    val browsersRead: StateFlow<Boolean> = _browsersRead
+
     /** The browsers' UIDs, for the Log's "Browsers" filter. */
     private val _browserUids = MutableStateFlow<Set<Int>>(emptySet())
     val browserUids: StateFlow<Set<Int>> = _browserUids
+
+    /**
+     * Whether the page-filtering CA is installed in Android's user credentials: shared across
+     * Home, Filters and Page filtering so switching tabs never flickers or re-scans KeyStore.
+     */
+    private val _caInstalled = MutableStateFlow<Boolean?>(if (HttpsConfig.available) null else false)
+    val caInstalled: StateFlow<Boolean?> = _caInstalled
+
+    fun refreshCaInstalled() {
+        if (!HttpsConfig.available) {
+            _caInstalled.value = false
+            return
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            val was = _caInstalled.value
+            val now = CaManager.isInstalled(ctx)
+            _caInstalled.value = now
+            // Just installed while returning from Settings: tell :core at once.
+            if (now && was == false) notifyCore()
+        }
+    }
 
     init {
         // The kept copy of the settings belongs to the session that imported them ("Undo import"
@@ -173,6 +201,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 val list = HttpsConfig.browsers(ctx)
                 _browsers.value = list
                 _browserUids.value = list.map { it.uid }.toSet()
+                _browsersRead.value = true
                 // A list that was never downloaded (new in the catalog, or first HTTPS enable
                 // interrupted) is fetched now rather than at the next daily check. Otherwise an
                 // engine built by an older version (or from other rules) is rebuilt; unchanged
@@ -189,6 +218,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             }
         }
         refreshFilterMeta()
+        refreshCaInstalled()
     }
 
     /** The persisted settings (waits for the first read, unlike [settings]' placeholder). */
@@ -197,8 +227,6 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     fun refreshFilterMeta() {
         viewModelScope.launch(Dispatchers.IO) { _filterMeta.value = FilterStore(ctx).readMeta() }
     }
-
-    // ---- protection ----
 
     /** Android did not give the VPN permission to the last Turn on (Home shows why, once). */
     val vpnRefused = MutableStateFlow(false)
@@ -210,18 +238,12 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     fun pause(minutes: Int = 0) = AdusterVpnService.pause(ctx, minutes)
     fun resume() = AdusterVpnService.resume(ctx)
 
-    // ---- settings ----
-
     /**
      * Persists a change and tells :core to apply it. Changes to what the filter tables are built
      * from are compiled by a job (never in the always-on process, and never in this screen's
-     * scope, where leaving the app would freeze or kill the work).
+     * scope). When [fetch] is true, one job fetches missing lists and compiles. [saved] is toasted
+     * once written.
      */
-    /**
-     * [fetch]: the change may need lists that are not on disk yet; one job then fetches them and
-     * compiles (a compile job beside it would only build the engines twice).
-     */
-    /** Saves [transform]'s change; [saved]: said once it is written (a full disk says so instead). */
     fun update(fetch: Boolean = false, saved: String? = null, transform: (Settings) -> Settings): Deferred<Boolean> =
         saving {
             // "Before" is what the transform really saw (the StateFlow can lag or still hold
@@ -299,17 +321,18 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             val list = HttpsConfig.browsers(ctx)
             _browsers.value = list
             _browserUids.value = list.map { it.uid }.toSet()
+            _browsersRead.value = true
         }
     }
 
     /** The user asked for a new certificate (the old one cannot be used); saved to Downloads. */
     suspend fun recreateCa(): String? = withContext(Dispatchers.IO) {
-        runCatching { if (CaManager.recreate(ctx) == null) null else CaManager.exportToDownloads(ctx)?.let { CaManager.savedName(ctx, it) } }.getOrNull()
+        runCatching { if (CaManager.recreate(ctx) == null) null else CaManager.exportToDownloads(ctx)?.let { CaManager.savedName(ctx, it) } }.getOrNull().also {
+            _caInstalled.value = CaManager.isInstalled(ctx)
+        }
     }
 
     fun updateFiltersNow() = FilterJobs.runNow(ctx)
-
-    // ---- user rules ----
 
     /**
      * Changes the user's rules. The DNS part is loaded by :core at once; when the part for
@@ -325,38 +348,56 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             true
         }
 
-    /** The rules before and after the last rule added from the Log, for its Undo. */
-    @Volatile
-    private var lastAdded: Pair<String, String>? = null
-
-    /** The save of the last rule added, which its Undo waits for. */
-    @Volatile
-    private var lastAdd: Deferred<Boolean>? = null
-
-    /** Adds [rule]; true once saved. */
-    fun addUserRule(rule: String): Deferred<Boolean> =
-        setUserRules { before -> UserRules.withRule(before, rule).also { lastAdded = before to it } }.also { lastAdd = it }
-
     /**
-     * Takes back the last rule added from the Log, unless the rules changed again since. It waits
-     * for that rule's save: an Undo tapped while the disk was busy found nothing to take back.
+     * Adds [rule] and returns its save handle together with a self-contained undo action that only
+     * reverts this exact addition (never an overlapping later save).
      */
-    fun undoAddedRule() {
-        val add = lastAdd
-        viewModelScope.launch(Dispatchers.IO) {
-            add?.await()
-            val (before, after) = lastAdded ?: return@launch
-            lastAdded = null
-            setUserRules { cur -> if (cur == after) before else cur }
+    fun addUserRuleWithUndo(rule: String): Pair<Deferred<Boolean>, () -> Unit> {
+        val snap = java.util.concurrent.atomic.AtomicReference<Pair<String, String>?>(null)
+        val write = setUserRules { before ->
+            UserRules.withRule(before, rule).also { after ->
+                snap.set(before to after)
+            }
         }
+        val undo = {
+            Saves.launch {
+                write.await()
+                val (before, after) = snap.getAndSet(null) ?: return@launch true
+                setUserRules { cur -> if (cur == after) before else cur }.await()
+            }
+            Unit
+        }
+        return write to undo
     }
 
-    /** Saves the user's rules; the browser part is recompiled into the page filter right away. */
-    /** [saved]: what to say once the rules are on disk (never before: a full disk says so instead). */
+    /** Adds [rule]; true once saved. */
+    fun addUserRule(rule: String): Deferred<Boolean> = addUserRuleWithUndo(rule).first
+
+    /** Saves the user's rules; [saved] is toasted once written to disk. */
     fun saveUserRules(text: String, saved: String? = null) = setUserRules(saved) { text }
 
     /** Allowed (true) or blocked (false) everywhere, or no rule (null), for a whole site. */
     fun setSite(host: String, allow: Boolean?) = setUserRules { UserRules.withSite(it, host, allow) }
+
+    /** Restores a removed site rule only if [host] has not been added again in the meantime. */
+    fun restoreSiteIfAbsent(host: String, allow: Boolean) = setUserRules { cur ->
+        val sites = UserRules.sites(cur)
+        if (host in sites.allowed || host in sites.blocked) cur else UserRules.withSite(cur, host, allow)
+    }
+
+    /** Drops cached log rows when logging is turned off so stale entries cannot linger in the UI. */
+    fun clearCachedLog() {
+        viewModelScope.launch(Dispatchers.IO) {
+            logPoll.lock()
+            try {
+                _log.value = emptyList()
+                logSeq = 0L
+                _logClearVersion.update { it + 1 }
+            } finally {
+                logPoll.unlock()
+            }
+        }
+    }
 
     /** Layers and errors of the rule lines (for the Rules screen), one native call. */
     fun analyzeRules(text: String): UserRules.Analysis =
@@ -365,8 +406,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     /** Saves a stall report to Downloads (through the core, which holds the data). */
     fun saveReport(): String? = client.call(null) { it.saveReport() }
 
-    /** Deletes saved reports from Downloads; how many there were. */
-    suspend fun deleteReports(): Int = withContext(Dispatchers.IO) { Reports.deleteAll(ctx) }
+    /** Deletes saved reports from Downloads: how many, none, or that it failed. */
+    suspend fun deleteReports(): Reports.DeleteResult = withContext(Dispatchers.IO) { Reports.deleteAll(ctx) }
 
     fun checkDomain(name: String): DomainCheck? = parseDomainCheck(client.call("{}") { it.checkDomain(name) })
 
@@ -382,7 +423,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     /** "Filter again": ends a bot-check bypass. */
     suspend fun unbypass(host: String): Boolean = withContext(Dispatchers.IO) { client.call(false) { it.unbypass(host) } }
 
-    /** Share to Aduster: [host] is not filtered for [minutes]; false when page filtering is not running. */
+    /** Share to Aduster: page filtering paused on [host] for [minutes]; false when page filtering is not running. */
     suspend fun pauseSite(host: String, minutes: Int): Boolean = withContext(Dispatchers.IO) { client.call(false) { it.pauseSite(host, minutes) } }
 
     /** Tells :core to read the settings again (e.g. the certificate was just installed). */
@@ -395,14 +436,15 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     fun userExcludes(host: String, s: Settings): Boolean =
         HttpsConfig.userHosts(s.httpsExclusions).any { host == it || host.endsWith(".$it") }
 
-    fun diagnostics(): JsonObject? = runCatching { Json.parseToJsonElement(client.call("{}") { it.diagnostics() }).jsonObject }.getOrNull()
+    fun diagnostics(): JsonObject? = runCatching {
+        val raw = client.call(null) { it.diagnostics() } ?: return@runCatching null
+        Json.parseToJsonElement(raw).jsonObject.takeIf { it.isNotEmpty() }
+    }.getOrNull()
 
     fun processExits(): List<ProcessExits.Exit> = ProcessExits.recent(ctx)
 
     /** When protection started, stopped, paused and resumed (oldest first); a file, so also while it is off. */
     fun timeline(): List<app.aduster.vpn.Timeline.Entry> = app.aduster.vpn.Timeline.read(ctx)
-
-    // ---- log ----
 
     private val _pendingLogFilter = MutableStateFlow<LogFilterRequest?>(null)
     val pendingLogFilter: StateFlow<LogFilterRequest?> = _pendingLogFilter
@@ -471,7 +513,10 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         logPoll.lock()
         try {
             val ok = client.call(false) { it.clearLog(); true }
-            if (ok) _log.value = emptyList()
+            if (ok) {
+                _log.value = emptyList()
+                _logClearVersion.update { it + 1 }
+            }
             ok
         } finally {
             logPoll.unlock()
@@ -480,8 +525,6 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     /** True if the core was reached (it writes the stats file: off the main thread). */
     suspend fun resetStats(): Boolean = withContext(Dispatchers.IO) { client.call(false) { it.resetStats(); true } }
-
-    // ---- apps ----
 
     /**
      * App names by UID, resolved on a background thread as UIDs show up in the log and stats
@@ -535,7 +578,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         if (iconLoads.add(key)) {
             viewModelScope.launch(Dispatchers.IO) {
                 val bmp = runCatching {
-                    val d = ctx.packageManager.getApplicationIcon(pkg() ?: return@launch)
+                    val name = pkg() ?: return@runCatching null
+                    val d = ctx.packageManager.getApplicationIcon(name)
                     val px = (28 * ctx.resources.displayMetrics.density).toInt()
                     val b = Bitmap.createBitmap(px, px, Bitmap.Config.ARGB_8888)
                     d.setBounds(0, 0, px, px)
@@ -548,7 +592,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                     if (!iconBump.getAndSet(true)) {
                         delay(100)
                         iconBump.set(false)
-                        _iconVersion.value++
+                        _iconVersion.update { it + 1 }
                     }
                 } else {
                     iconLoads.remove(key)
@@ -575,8 +619,6 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         app.aduster.ui.settings.appRows(facts, keep = storedSettings().excludedApps)
     }
 
-    // ---- backup ----
-
     /** Writes the settings to a user-picked document (off the main thread), marked as ours. */
     suspend fun exportSettings(uri: android.net.Uri): Boolean = withContext(Dispatchers.IO) {
         val json = SettingsBackup.encode(storedSettings().copy(enabled = false, pausedUntil = 0))
@@ -590,55 +632,72 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
      */
     suspend fun readImport(uri: android.net.Uri): SettingsBackup.Read = withContext(Dispatchers.IO) {
         // A file over 2 MiB is not a settings file: read no further (it would all sit in memory).
-        val text = runCatching { ctx.contentResolver.openInputStream(uri)?.use { SettingsBackup.readCapped(it) } }.getOrNull().orEmpty()
         val pm = ctx.packageManager
-        SettingsBackup.read(text, storedSettings(), pages = HttpsConfig.available) { pkg ->
+        SettingsBackup.readStream({ ctx.contentResolver.openInputStream(uri) }, storedSettings(), pages = HttpsConfig.available) { pkg ->
             runCatching { pm.getApplicationLabel(pm.getApplicationInfo(pkg, 0)).toString() }.getOrDefault(pkg)
         }
     }
+
+    private val _importPreview = MutableStateFlow<SettingsBackup.Preview?>(null)
+    /** Pending settings import preview, kept across activity recreation until confirmed or dismissed. */
+    val importPreview: StateFlow<SettingsBackup.Preview?> = _importPreview
+    fun setImportPreview(preview: SettingsBackup.Preview?) { _importPreview.value = preview }
 
     /** An import was applied in this app session and can be undone (the previous settings are kept). */
     val undoImport: StateFlow<Boolean> = undoable
 
     /**
-     * Applies a confirmed import: both filter engines are rebuilt from what is on disk (the
-     * user's cosmetic rules and page lists too), and lists the imported settings enable but were
-     * never downloaded are fetched. The settings before it are kept for "Undo import".
+     * Applies a confirmed import in [Saves] (surviving screen disposal), rebuilds filter engines,
+     * fetches any missing lists, and keeps a copy of the previous settings for "Undo import".
      */
-    /** Runs in [Saves]: leaving Settings right after the tap must not cut the import half-way. */
     suspend fun applyImport(imported: Settings): Boolean = Saves.launch {
-        val kept = SettingsBackup.applyKeepingCopy(ctx.filesDir, storedSettings()) { replaceSettings(imported) }
-        if (kept != null) undoable.value = kept
+        var applied: Settings? = null
+        val kept = SettingsBackup.applyKeepingCopy(ctx.filesDir, storedSettings()) { replaceSettings(imported)?.also { applied = it } != null }
+        if (kept != null) {
+            // The snapshot first: Undo import reads it as soon as it is offered.
+            importedAs = applied.takeIf { kept }
+            undoable.value = kept
+        }
         kept != null
     }.await()
+
+    /** The settings as the last import of this process left them (Undo import asks first once they changed). */
+    fun importedSettings(): Settings? = importedAs
 
     suspend fun undoImport(): Boolean = Saves.launch {
         val f = java.io.File(ctx.filesDir, SettingsBackup.BEFORE_IMPORT)
         val prev = runCatching { SettingsBackup.restore(f.readText()) }.getOrNull() ?: return@launch false
-        if (!replaceSettings(prev)) return@launch false
+        if (replaceSettings(prev) == null) return@launch false
         f.delete()
         undoable.value = false
+        importedAs = null
         true
     }.await()
 
-    /** False when the settings could not be saved (a full disk): nothing else is done. */
-    private suspend fun replaceSettings(next: Settings): Boolean {
+    /** The settings as saved, or null when they could not be saved (a full disk): nothing else is done. */
+    private suspend fun replaceSettings(next: Settings): Settings? {
         var before = Settings()
-        val after = store.trySave { current -> before = current; next.copy(enabled = current.enabled, pausedUntil = current.pausedUntil) } ?: return false
+        val after = store.trySave { current -> before = current; next.copy(enabled = current.enabled, pausedUntil = current.pausedUntil) } ?: return null
         AdusterVpnService.notifySettingsChanged(ctx)
+        // A log turned off by the import (or its undo) leaves no rows on screen, as the switch does.
+        if (SettingsBackup.importClearsLog(before, after)) clearCachedLog()
         // The widget draws in the app's theme, as after a change in Settings.
         if (before.theme != after.theme) app.aduster.widget.StatsWidget.refresh(ctx)
         FilterJobs.schedule(ctx, after)
         FilterJobs.afterChange(ctx, after, compileChanged = true, fetch = true)
-        return true
+        return after
     }
 
     companion object {
         /** Whether an import of this process can be undone: shared, as every window's view model shows it. */
         private val undoable = MutableStateFlow(false)
+
+        /** What the last import of this process applied (see [importedSettings]). */
+        @Volatile
+        private var importedAs: Settings? = null
         private val staleCopyChecked = java.util.concurrent.atomic.AtomicBoolean(false)
 
         /** What a screen says when a change could not be written. */
-        const val NOT_SAVED = "Could not save: storage is full"
+        const val NOT_SAVED = "Could not save settings. Check available storage."
     }
 }

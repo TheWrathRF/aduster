@@ -5,6 +5,7 @@ import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
@@ -59,13 +60,17 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import app.aduster.filters.UserRules
 import app.aduster.ui.BackBar
 import app.aduster.ui.MainViewModel
-import app.aduster.ui.common.Card
+import app.aduster.ui.common.AdSheet
+import app.aduster.ui.common.Chevron
 import app.aduster.ui.common.Corners
+import app.aduster.ui.common.Group
 import app.aduster.ui.common.Gutter
+import app.aduster.ui.common.ListRow
 import app.aduster.ui.common.Motion
-import app.aduster.ui.common.PillButton
-import app.aduster.ui.common.SectionHeading
+import app.aduster.ui.common.RowIcon
+import app.aduster.ui.common.ScreenNote
 import app.aduster.ui.common.TextAction
+import app.aduster.ui.theme.AdIcons
 import app.aduster.ui.theme.LocalPalette
 import app.aduster.ui.theme.Palette
 import app.aduster.ui.theme.Type
@@ -76,13 +81,13 @@ import kotlinx.coroutines.withContext
 
 /** The Syntax card: a rule and what it does. */
 internal val RULE_SYNTAX: List<Pair<String, String>> = listOf(
-    "||ads.example.com^" to "block, with subdomains",
-    "@@||shop.example.com^" to "always allow",
-    "|exact.example.com^|" to "this name only",
-    "/^ad[0-9]+\\./" to "regular expression",
-    "example.com##.ad-box" to "hide (web pages)",
-    "||example.com/ads/*" to "URL path (web pages)",
-    "! note" to "comment",
+    "||ads.example.com^" to "Block this domain and its subdomains",
+    "@@||shop.example.com^" to "Allow this domain and its subdomains",
+    "|exact.example.com^|" to "Only this exact name",
+    "/^ad[0-9]+\\./" to "Regular expression",
+    "example.com##.ad-box" to "Hide a page element",
+    "||example.com/ads/*" to "Block a URL path in pages",
+    "! note" to "Comment",
 )
 
 /** Where each line of [text] starts: one entry per line, the first 0. */
@@ -96,8 +101,8 @@ internal fun lineStarts(text: String): IntArray {
 /** How many digits the line-number gutter is wide: the last line's, at least two. */
 internal fun gutterDigits(lines: Int): Int = maxOf(2, lines.toString().length)
 
-/** Placeholder shown inside an empty rules editor; syntax help stays once in the card below. */
-internal fun rulesEditorPlaceholder(text: String): String? = if (text.isEmpty()) "One rule per line" else null
+/** Placeholder shown inside an empty rules editor; syntax help lives in the Rule examples sheet. */
+internal fun rulesEditorPlaceholder(text: String): String? = if (text.isEmpty()) "||example.org^" else null
 
 
 /**
@@ -215,7 +220,10 @@ fun RulesScreen(vm: MainViewModel, onBack: () -> Unit) {
         val want = d.toSave
         draft = d.saving()
         val write = vm.saveUserRules(want, saved = toast)
-        scope.launch { draft = draft?.afterSave(want, write.await()) }
+        scope.launch {
+            val written = write.await()
+            draft = draft?.afterSave(want, written)
+        }
     }
     var layout by remember { mutableStateOf<TextLayoutResult?>(null) }
     val measurer = rememberTextMeasurer()
@@ -248,31 +256,22 @@ fun RulesScreen(vm: MainViewModel, onBack: () -> Unit) {
 
     val errorLines = analysis.errors.map { it.first }.toSet()
     val highlight = remember(p, errorLines) { RuleHighlight(p, errorLines) }
+    var examplesSheet by rememberSaveable { mutableStateOf(false) }
 
     Column(Modifier.fillMaxSize().imePadding()) {
         BackBar("My rules", onBack) {
-            TextAction(if (dirty) "Save" else "Saved", color = if (dirty) p.accent else p.muted) {
-                save()
-            }
+            if (dirty) TextAction("Save", color = p.accent) { save("Rules saved") }
         }
         Column(Modifier.weight(1f).verticalScroll(rememberScrollState())) {
-            SectionHeading("Rules")
-            val dns = analysis.layers.values.count { it == UserRules.Layer.DNS }
-            val chrome = analysis.layers.values.count { it == UserRules.Layer.CHROME }
-            if (dns + chrome > 0) {
-                Text(
-                    "$dns DNS, $chrome page",
-                    style = Type.small,
-                    color = p.muted,
-                    modifier = Modifier.padding(horizontal = Gutter + 16.dp).padding(bottom = 8.dp),
-                )
-            }
+            ScreenNote("One rule per line")
+            val editorShape = RoundedCornerShape(Corners.card)
             Row(
                 Modifier
                     .fillMaxWidth()
                     .padding(horizontal = Gutter)
-                    .clip(RoundedCornerShape(Corners.outer))
+                    .clip(editorShape)
                     .background(p.surface)
+                    .border(1.dp, p.edge, editorShape)
                     .padding(vertical = 16.dp)
                     // Line numbers at the top of each rule line (a long rule may wrap), drawn in
                     // one pass (one Text per line makes long rule lists slow to edit).
@@ -313,30 +312,33 @@ fun RulesScreen(vm: MainViewModel, onBack: () -> Unit) {
                 )
             }
             AnimatedVisibility(visible = analysis.errors.isNotEmpty(), enter = fadeIn(tween(Motion.MEDIUM)), exit = fadeOut(tween(Motion.SHORT))) {
-                Column(Modifier.padding(horizontal = Gutter + 16.dp, vertical = 10.dp)) {
+                Column(Modifier.padding(horizontal = Gutter + 4.dp, vertical = 10.dp)) {
                     analysis.errors.take(6).forEach { (line, why) ->
                         Row {
                             Text("Line $line  ", style = Type.small, color = p.warn)
                             Text(why, style = Type.small, color = p.muted)
                         }
                     }
-                    Text("These lines are ignored.", style = Type.small, color = p.muted)
+                    Text("Invalid rules are ignored", style = Type.small, color = p.muted)
                 }
             }
-            SectionHeading("Syntax")
-            Card { SyntaxHelp() }
-            Text(
-                "Your rules override every list.",
-                style = Type.small,
-                color = p.muted,
-                modifier = Modifier.padding(horizontal = Gutter + 16.dp, vertical = 12.dp),
-            )
+            Spacer(Modifier.height(14.dp))
+            Group {
+                row {
+                    ListRow(
+                        "Rule examples",
+                        leading = { RowIcon(AdIcons.Code) },
+                        onClick = { examplesSheet = true },
+                    ) { Chevron() }
+                }
+            }
             Spacer(Modifier.height(24.dp))
         }
-        AnimatedVisibility(visible = dirty, enter = fadeIn(tween(Motion.MEDIUM)), exit = fadeOut(tween(Motion.SHORT))) {
-            PillButton("Save rules", Modifier.fillMaxWidth().padding(Gutter), filled = true) {
-                save()
-            }
+    }
+
+    if (examplesSheet) {
+        AdSheet("Rule examples", onDismiss = { examplesSheet = false }) {
+            SyntaxHelp()
         }
     }
 }
@@ -381,7 +383,7 @@ private val ANCHORS = Regex("""\|\||\||\^""")
 
 /**
  * Colours rule syntax without changing the text: exceptions (`@@`) and cosmetic separators in
- * the accent, anchors and `$options` muted, comments faint, ignored lines struck in amber.
+ * the accent, anchors, comments, and `$options` muted, invalid lines struck in amber.
  */
 private class RuleHighlight(private val p: Palette, private val errorLines: Set<Int>) : VisualTransformation {
     override fun filter(text: AnnotatedString): TransformedText {

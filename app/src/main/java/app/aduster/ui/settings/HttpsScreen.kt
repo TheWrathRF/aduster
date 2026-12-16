@@ -1,24 +1,32 @@
 package app.aduster.ui.settings
 
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Intent
 import android.provider.Settings as AndroidSettings
 import android.widget.Toast
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -29,9 +37,9 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
@@ -43,21 +51,25 @@ import androidx.lifecycle.compose.LifecycleEventEffect
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.repeatOnLifecycle
+import app.aduster.filters.UpdatePhase
 import app.aduster.https.Browser
 import app.aduster.https.HttpsConfig
 import app.aduster.ui.BackBar
 import app.aduster.ui.MainViewModel
-import app.aduster.ui.common.AdDialog
+import app.aduster.ui.common.ActionButton
+import app.aduster.ui.common.AdSheet
 import app.aduster.ui.common.AppIcon
+import app.aduster.ui.common.AppRowText
 import app.aduster.ui.common.Card
 import app.aduster.ui.common.Chevron
 import app.aduster.ui.common.Corners
 import app.aduster.ui.common.Group
 import app.aduster.ui.common.Gutter
 import app.aduster.ui.common.Haptics
+import app.aduster.ui.common.InfoBanner
 import app.aduster.ui.common.ListRow
-import app.aduster.ui.common.PillButton
-import app.aduster.ui.common.RowIcon
+import app.aduster.ui.common.ProgressStrip
+import app.aduster.ui.common.ScreenNote
 import app.aduster.ui.common.SectionHeading
 import app.aduster.ui.common.TextAction
 import app.aduster.ui.common.ToggleRow
@@ -71,7 +83,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
-/** Page filtering in browsers: what it does, the one-time certificate install, browsers and exclusions. */
+/** Page filtering in browsers: certificate state, toggle, supported browsers, and never-decrypted hosts. */
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun HttpsScreen(vm: MainViewModel, onBack: () -> Unit) {
@@ -81,23 +93,21 @@ fun HttpsScreen(vm: MainViewModel, onBack: () -> Unit) {
     val s by vm.settings.collectAsStateWithLifecycle()
     val stats by vm.stats.collectAsStateWithLifecycle()
     val browsers by vm.browsers.collectAsStateWithLifecycle()
+    val browsersRead by vm.browsersRead.collectAsStateWithLifecycle()
     val progress by vm.updateProgress.collectAsStateWithLifecycle()
     val iconVersion by vm.iconVersion.collectAsStateWithLifecycle()
-    var installed by remember { mutableStateOf<Boolean?>(null) }
+    val installed by vm.caInstalled.collectAsStateWithLifecycle()
     var fingerprint by remember { mutableStateOf<String?>(null) }
-    var needsNew by remember { mutableStateOf(false) }
+    // Null until checked: the step waits for it, never showing Ready or Save on a guess.
+    var needsNew by remember { mutableStateOf<Boolean?>(null) }
     var savedAs by remember { mutableStateOf<String?>(null) }
-    var recreateDialog by remember { mutableStateOf(false) }
+    var recreateDialog by rememberSaveable { mutableStateOf(false) }
     var showCertDetails by rememberSaveable { mutableStateOf(false) }
-    // Null until the stored list is read: the editor never starts from placeholder settings,
-    // where "Save" would erase the list (the same guard as My rules).
     var draft by rememberSaveable(stateSaver = EditorDraftSaver) { mutableStateOf<EditorDraft?>(null) }
     LaunchedEffect(Unit) {
         val stored = vm.storedSettings().httpsExclusions
         draft = draft?.based(stored) ?: EditorDraft.loaded(stored, trimStart = true)
     }
-    // A host stored elsewhere while this screen is open (Share to Aduster's Never decrypt) is
-    // taken in while the user has typed nothing, as in My rules.
     val read by vm.settingsRead.collectAsStateWithLifecycle()
     LaunchedEffect(s.httpsExclusions, read, draft == null) { if (read) draft = draft?.stored(s.httpsExclusions) }
     val exclusions = draft?.text.orEmpty()
@@ -105,157 +115,159 @@ fun HttpsScreen(vm: MainViewModel, onBack: () -> Unit) {
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     val scope = rememberCoroutineScope()
 
-    /** Saves what the user changed, once; a failed write leaves it changed (see [EditorDraft.afterSave]). */
     fun save(toast: String? = null) {
         val d = draft?.takeIf { it.changed } ?: return
         val want = d.toSave
         draft = d.saving()
         val write = vm.update(saved = toast) { it.copy(httpsExclusions = want) }
-        scope.launch { draft = draft?.afterSave(want, write.await()) }
+        scope.launch {
+            val written = write.await()
+            draft = draft?.afterSave(want, written)
+        }
     }
 
-    // Re-check every time the user comes back from system settings.
     LaunchedEffect(lifecycle) {
         lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
-            val was = installed
-            installed = withContext(Dispatchers.IO) { vm.caInstalled() }
+            vm.refreshCaInstalled()
             fingerprint = withContext(Dispatchers.IO) { vm.caFingerprint() }
             needsNew = withContext(Dispatchers.IO) { vm.caNeedsNew() }
             savedAs = withContext(Dispatchers.IO) { vm.caSavedName() }
             vm.refreshBrowsers()
-            // Just installed: the core re-checks at once instead of trusting its cached "no".
-            if (installed == true && was != true) vm.notifyCore()
         }
     }
 
-    // Leaving the screen saves the edits, as My rules does; not on a rotation.
     val activity = ctx as? android.app.Activity
     DisposableEffect(Unit) {
         onDispose {
             if (activity?.isChangingConfigurations != true) save("Never-decrypt list saved")
         }
     }
-    // Leaving the app saves too, as in My rules.
     LifecycleEventEffect(Lifecycle.Event.ON_STOP) {
         if (activity?.isChangingConfigurations != true) save()
     }
 
-    val folded = certificateStepsFolded(installed, needsNew)
+    val step = certStep(installed, needsNew, savedAs)
 
-    // Above the keyboard: the never-decrypt editor and its Save sit at the end of the page.
     Column(Modifier.fillMaxSize().imePadding().verticalScroll(rememberScrollState())) {
         BackBar("Page filtering", onBack)
-        Intro("Removes ads inside web pages in Chromium browsers, using a certificate made on this phone. Firefox gets DNS filtering only.")
+        Spacer(Modifier.height(10.dp))
 
-        if (!folded) {
-            SectionHeading("Save the certificate")
-            Card {
-                // The first thing to do while the certificate is not installed.
-                PillButton("Save to Downloads", Modifier.fillMaxWidth(), filled = installed == false) {
-                    scope.launch {
-                        val name = vm.exportCa()
-                        fingerprint = withContext(Dispatchers.IO) { vm.caFingerprint() }
-                        if (name != null) savedAs = name
-                        Toast.makeText(ctx, if (name != null) "Saved as Downloads/$name" else "Could not save the certificate", Toast.LENGTH_SHORT).show()
-                    }
-                }
-                fingerprint?.let { fp ->
-                    Spacer(Modifier.height(16.dp))
-                    CertificateFingerprint(fp)
-                }
-                // The old certificate is never replaced silently; only this explicit action does it.
-                if (needsNew) {
-                    Spacer(Modifier.height(12.dp))
-                    Text("This certificate can no longer be used. Create a new one and install it.", style = Type.small, color = p.warn)
-                    Spacer(Modifier.height(12.dp))
-                    PillButton("Create a new certificate", Modifier.fillMaxWidth()) { recreateDialog = true }
-                }
-            }
-
-            SectionHeading("Install the certificate")
-            Card {
-                // Menu paths differ by maker: Settings' own search finds the page on every phone.
-                Text(installStep(savedAs), style = Type.body, color = p.text)
-                Spacer(Modifier.height(16.dp))
-                PillButton("Open Settings", Modifier.fillMaxWidth()) {
-                    runCatching { ctx.startActivity(Intent(AndroidSettings.ACTION_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) }
-                }
-            }
-
-            SectionHeading("Turn it on")
-        } else {
-            Spacer(Modifier.height(8.dp))
-        }
-
-        Group {
-            row {
-                if (folded) {
-                    ListRow(
-                        "Certificate: installed",
-                        leading = { RowIcon(AdIcons.Check, tint = p.accent) },
-                        onClick = if (fingerprint != null) ({ showCertDetails = !showCertDetails }) else null,
-                        onClickLabel = if (showCertDetails) "Hide fingerprint" else "Show fingerprint",
-                    ) {
-                        if (fingerprint != null) Chevron(turned = showCertDetails)
-                    }
-                } else {
-                    ListRow(
-                        "Certificate",
-                        leading = { RowIcon(if (installed == true) AdIcons.Check else AdIcons.Warn, tint = if (installed == false) p.warn else p.accent) },
-                    ) {
-                        when (installed) {
-                            null -> ValueText("Checking…")
-                            true -> ValueText("Installed", p.accent)
-                            false -> ValueText("Not installed", p.warn)
+        // One step at a time: what to do now and its one button, then the switch once it is done.
+        when (step) {
+            CertStep.READY -> {
+                InfoBanner(
+                    icon = AdIcons.Shield,
+                    title = "Certificate installed",
+                    detail = "Ready for browser filtering",
+                    onClick = if (fingerprint != null) ({ showCertDetails = !showCertDetails }) else null,
+                    trailing = if (fingerprint != null) ({ Chevron(turned = showCertDetails) }) else null,
+                )
+                if (showCertDetails) {
+                    fingerprint?.let { fp ->
+                        Card(Modifier.padding(top = 8.dp)) {
+                            CertificateFingerprint(fp)
                         }
                     }
                 }
             }
-            // Switching off always stays possible: with the certificate removed first, the stored
-            // "on" could otherwise never be cleared.
-            row {
-                ToggleRow(
-                    "Filter pages in browsers",
-                    when {
-                        installed == true -> null
-                        s.httpsFiltering -> "Not working without the certificate"
-                        else -> "Install the certificate first"
-                    },
-                    checked = s.httpsFiltering,
-                    enabled = installed == true || s.httpsFiltering,
-                ) { vm.setHttpsFiltering(it) }
-            }
-        }
-
-        if (folded && showCertDetails) {
-            fingerprint?.let { fp ->
-                Card(Modifier.padding(top = 8.dp)) {
-                    CertificateFingerprint(fp)
+            CertStep.CHECKING -> InfoBanner(icon = AdIcons.Shield, title = "Checking certificate…")
+            else -> {
+                Card {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Icon(AdIcons.Warn, null, tint = p.warn, modifier = Modifier.size(22.dp))
+                        Spacer(Modifier.width(12.dp))
+                        Text(
+                            if (step == CertStep.REPLACE) "Certificate unusable" else "Certificate required",
+                            style = Type.bodyStrong,
+                            color = p.text,
+                        )
+                    }
+                    Spacer(Modifier.height(6.dp))
+                    when (step) {
+                        CertStep.SAVE -> {
+                            Text("Save Aduster's certificate to Downloads to filter ads inside browser pages.", style = Type.small, color = p.text2)
+                            Spacer(Modifier.height(14.dp))
+                            ActionButton("Save certificate", Modifier.fillMaxWidth(), filled = true) {
+                                scope.launch {
+                                    val name = vm.exportCa()
+                                    fingerprint = withContext(Dispatchers.IO) { vm.caFingerprint() }
+                                    if (name != null) savedAs = name
+                                    Toast.makeText(ctx, if (name != null) "Saved as Downloads/$name" else "Could not save certificate", Toast.LENGTH_SHORT).show()
+                                }
+                            }
+                        }
+                        CertStep.INSTALL -> {
+                            Text(installStep(savedAs), style = Type.small, color = p.text2)
+                            Spacer(Modifier.height(14.dp))
+                            ActionButton("Open Settings", Modifier.fillMaxWidth(), filled = true) {
+                                runCatching { ctx.startActivity(Intent(AndroidSettings.ACTION_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) }
+                            }
+                            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.Center) {
+                                TextAction("Save again", color = p.muted) {
+                                    scope.launch {
+                                        val name = vm.exportCa()
+                                        fingerprint = withContext(Dispatchers.IO) { vm.caFingerprint() }
+                                        if (name != null) savedAs = name
+                                        Toast.makeText(ctx, if (name != null) "Saved as Downloads/$name" else "Could not save certificate", Toast.LENGTH_SHORT).show()
+                                    }
+                                }
+                            }
+                            fingerprint?.let { fp ->
+                                Box(Modifier.fillMaxWidth().padding(vertical = 8.dp).height(1.dp).background(p.line))
+                                CertificateFingerprint(fp)
+                            }
+                        }
+                        else -> {
+                            Text("Replace this certificate to resume page filtering.", style = Type.small, color = p.text2)
+                            Spacer(Modifier.height(14.dp))
+                            ActionButton("Create new certificate", Modifier.fillMaxWidth(), filled = true) { recreateDialog = true }
+                        }
+                    }
                 }
             }
         }
 
-        // After page filtering is switched on its lists download and the page rules are built
-        // (30-40 s on a phone): the same strip as on Filters, only while that work runs, and while
-        // it waits for a network (that wait is not marked as page work, so it went unsaid here).
-        val work = progress?.takeIf { it.withPages || (s.httpsFiltering && it.phase == app.aduster.filters.UpdatePhase.WAITING_NETWORK) }
-        app.aduster.ui.common.ProgressStrip(
+        val certReady = installed == true && needsNew == false
+        Spacer(Modifier.height(14.dp))
+        Group {
+            row {
+                ToggleRow(
+                    "Filter pages",
+                    when {
+                        certReady -> "Hide ads inside web pages"
+                        needsNew == true -> "Create a new certificate first"
+                        s.httpsFiltering -> "Certificate required"
+                        else -> "Install certificate first"
+                    },
+                    checked = s.httpsFiltering,
+                    enabled = certReady || s.httpsFiltering,
+                ) { vm.setHttpsFiltering(it) }
+            }
+        }
+
+        val work = progress?.takeIf { it.withPages || (s.httpsFiltering && it.phase == UpdatePhase.WAITING_NETWORK) }
+        ProgressStrip(
             phase = work?.phase,
             done = work?.done ?: 0,
             total = work?.total ?: 0,
+            failed = work?.failed.orEmpty(),
             withPages = true,
             modifier = Modifier.padding(top = 8.dp),
         )
 
         SectionHeading("Browsers")
-        val pagesOn = s.httpsFiltering && installed == true
-        val browserRows = remember(browsers, stats?.filteredBrowsers, stats?.untrustedBrowsers, pagesOn, s.excludedApps) {
-            browserFilterRows(browsers, stats?.filteredBrowsers.orEmpty(), stats?.untrustedBrowsers.orEmpty(), pagesOn, s.excludedApps)
+        val pagesOn = s.httpsFiltering && certReady
+        // Supported is not filtered: only while protection runs, unpaused, with the page engine up.
+        val active = stats?.running == true && stats?.httpsActive == true && !s.isPaused()
+        val browserRows = remember(browsers, stats?.filteredBrowsers, stats?.untrustedBrowsers, pagesOn, s.excludedApps, active) {
+            browserFilterRows(browsers, stats?.filteredBrowsers.orEmpty(), stats?.untrustedBrowsers.orEmpty(), pagesOn, s.excludedApps, active)
         }
-        if (browserRows.isEmpty()) {
-            Note("No browsers found on this phone.")
+        if (!browsersRead) {
+            ScreenNote("Checking browsers…")
+        } else if (browserRows.isEmpty()) {
+            ScreenNote("No browsers installed")
         } else {
-            Group {
+            Group(dividerStart = AppRowText) {
                 browserRows.forEach { r ->
                     row {
                         val icon = remember(iconVersion, r.browser.pkg) { vm.appIcon(r.browser.pkg) }
@@ -268,7 +280,8 @@ fun HttpsScreen(vm: MainViewModel, onBack: () -> Unit) {
         }
 
         SectionHeading("Never decrypted")
-        Note("Banks, payments, government, health and sign-in pages are always left alone. Add your own, one site per line.")
+        ScreenNote("One domain per line. Sensitive sites are already excluded.", Modifier.padding(top = 0.dp))
+        val exclShape = RoundedCornerShape(Corners.card)
         BasicTextField(
             value = exclusions,
             onValueChange = { v -> draft = draft?.typed(v) },
@@ -277,21 +290,20 @@ fun HttpsScreen(vm: MainViewModel, onBack: () -> Unit) {
             modifier = Modifier
                 .padding(horizontal = Gutter)
                 .fillMaxWidth()
-                .clip(RoundedCornerShape(Corners.outer))
+                .clip(exclShape)
                 .background(p.surface)
+                .border(1.dp, p.edge, exclShape)
                 .padding(16.dp)
-                // Grows with its lines and with large fonts.
-                .heightIn(min = 120.dp)
+                .heightIn(min = 100.dp)
                 .semantics { contentDescription = "Never decrypted sites" },
             decorationBox = { inner ->
-                if (exclusions.isEmpty()) Text("mybank.example\nwork.example", style = Type.mono, color = p.muted)
+                if (exclusions.isEmpty()) Text("example.org", style = Type.mono, color = p.muted)
                 inner()
             },
         )
-        // Links are fine (only the host is used); lines with no host at all are pointed out.
         val invalid = remember(exclusions) { HttpsConfig.invalidExclusionLines(exclusions) }
         if (invalid.isNotEmpty()) {
-            Note("Not a domain, ignored: line ${invalid.take(8).joinToString(", ")}", p.warn)
+            ScreenNote(invalidLinesNote(invalid.take(8)), color = p.warn)
         }
         if (dirty) {
             Row(Modifier.padding(horizontal = Gutter)) {
@@ -299,42 +311,33 @@ fun HttpsScreen(vm: MainViewModel, onBack: () -> Unit) {
                 TextAction("Save") { save() }
             }
         }
-
-        SectionHeading("Notes")
-        Note("Android's \"Network may be monitored\" notice refers to this certificate.")
-        Note("To remove it, turn this off, then search Settings for \"User credentials\".")
         Spacer(Modifier.height(32.dp))
     }
 
     if (recreateDialog) {
-        AdDialog(
+        AdSheet(
             "Create a new certificate?",
             onDismiss = { recreateDialog = false },
-            text = "The old one stops working. Remove it (search Settings for \"User credentials\") and install the new one.",
+            text = "Replaces the current certificate. Install the new one to resume page filtering.",
             confirm = "Create",
             destructive = true,
+            dismiss = "Cancel",
             onConfirm = {
                 recreateDialog = false
                 scope.launch {
                     val name = vm.recreateCa()
-                    // The new certificate is not installed yet: say so, and let the protection
-                    // process see the new one at once.
-                    installed = withContext(Dispatchers.IO) { vm.caInstalled() }
                     vm.notifyCore()
                     fingerprint = withContext(Dispatchers.IO) { vm.caFingerprint() }
                     needsNew = withContext(Dispatchers.IO) { vm.caNeedsNew() }
-                    if (name != null) savedAs = name
-                    Toast.makeText(ctx, if (name != null) "New certificate saved as Downloads/$name" else "Could not create it", Toast.LENGTH_LONG).show()
+                    // The old file is of no use now: without the new one saved, the step is Save again.
+                    savedAs = name
+                    Toast.makeText(ctx, if (name != null) "Saved as Downloads/$name" else "Could not create certificate", Toast.LENGTH_LONG).show()
                 }
             },
         )
     }
 }
 
-/**
- * Whole SHA-256 fingerprint, matching Android's certificate details; a tap copies it (a tap did
- * nothing while TalkBack offered it as a button, and the long press that copied buzzed twice).
- */
 @Composable
 private fun CertificateFingerprint(fp: String) {
     val p = LocalPalette.current
@@ -342,32 +345,46 @@ private fun CertificateFingerprint(fp: String) {
     val view = LocalView.current
     val copy = {
         Haptics.confirm(view)
-        val cm = ctx.getSystemService(android.content.ClipboardManager::class.java)
-        cm.setPrimaryClip(android.content.ClipData.newPlainText("fingerprint", fp))
+        val cm = ctx.getSystemService(ClipboardManager::class.java)
+        cm.setPrimaryClip(ClipData.newPlainText("fingerprint", fp))
         Toast.makeText(ctx, "Fingerprint copied", Toast.LENGTH_SHORT).show()
     }
     Text("Certificate fingerprint (SHA-256)", style = Type.small, color = p.muted)
     Spacer(Modifier.height(4.dp))
     Text(
-        fp,
+        formatFingerprint(fp),
         style = Type.mono,
         color = p.text2,
         modifier = Modifier
             .clip(RoundedCornerShape(Corners.inner))
-            .clickable(onClickLabel = "Copy the fingerprint", onClick = copy),
+            .clickable(onClickLabel = "Copy fingerprint", onClick = copy),
     )
 }
 
-/** Whether the save and install steps fold into the single "Certificate: installed" row. */
-internal fun certificateStepsFolded(installed: Boolean?, needsNew: Boolean): Boolean =
-    installed == true && !needsNew
+/** Breaks a colon-separated hex fingerprint into 8-byte lines so wrapping never splits a byte or leaves a leading colon. */
+internal fun formatFingerprint(fp: String): String {
+    val bytes = fp.trim().split(':').filter { it.isNotEmpty() }
+    if (bytes.size <= 8) return fp.trim()
+    return bytes.chunked(8).joinToString("\n") { it.joinToString(":") }
+}
 
-/**
- * The install step, naming the file as it was saved ([saved]; null before the first save): next
- * to a file an earlier install left, Downloads names it "Aduster_CA (1).crt".
- */
+/** Where the certificate's setup stands: each has one step to show and one button. */
+internal enum class CertStep { CHECKING, SAVE, INSTALL, READY, REPLACE }
+
+internal fun certStep(installed: Boolean?, needsNew: Boolean?, savedAs: String?): CertStep = when {
+    needsNew == true -> CertStep.REPLACE
+    installed == null || needsNew == null -> CertStep.CHECKING
+    installed -> CertStep.READY
+    !savedAs.isNullOrBlank() -> CertStep.INSTALL
+    else -> CertStep.SAVE
+}
+
 internal fun installStep(saved: String?): String =
-    "In Settings, search for \"CA certificate\", tap Install anyway and pick ${saved?.takeIf { it.isNotBlank() } ?: "Aduster_CA.crt"} from Downloads."
+    "Search Android Settings for \"CA certificate\", tap Install anyway, and select ${saved?.takeIf { it.isNotBlank() } ?: "Aduster_CA.crt"} in Downloads."
+
+/** The Never decrypted editor's note on lines it cannot use: "Invalid entry on line 2", "Invalid entries on lines 2, 5". */
+internal fun invalidLinesNote(lines: List<Int>): String =
+    if (lines.size == 1) "Invalid entry on line ${lines[0]}" else "Invalid entries on lines ${lines.joinToString(", ")}"
 
 private val CHROMIUM_EXACT = setOf(
     "com.android.chrome",
@@ -411,7 +428,6 @@ private val CHROMIUM_PREFIXES = listOf(
     "com.opera.browser",
 )
 
-/** Whether [pkg] is a Chromium browser whose pages can be filtered. */
 internal fun isChromiumBrowser(pkg: String): Boolean {
     val id = pkg.lowercase()
     return id in CHROMIUM_EXACT || CHROMIUM_PREFIXES.any { id.startsWith(it) }
@@ -419,45 +435,33 @@ internal fun isChromiumBrowser(pkg: String): Boolean {
 
 internal data class BrowserFilterRow(val browser: Browser, val pageFiltered: Boolean, val status: String)
 
-/**
- * Installed browsers with what they get now: with page filtering on ([pagesOn]: switched on and
- * the certificate installed), Chromium browsers (and any browser the proxy confirmed filtering)
- * get page filtering; Firefox, other browsers, any browser that refused the certificate, and
- * every browser while page filtering is off get DNS only; an excluded app gets neither.
- */
 internal fun browserFilterRows(
     browsers: List<Browser>,
     filteredBrowsers: List<String> = emptyList(),
     untrustedBrowsers: List<String> = emptyList(),
     pagesOn: Boolean = true,
     excludedApps: Set<String> = emptySet(),
+    /** Page filtering runs now (protection on, not paused, the page engine up). */
+    active: Boolean = true,
 ): List<BrowserFilterRow> = browsers.map { b ->
     if (b.pkg in excludedApps) return@map BrowserFilterRow(b, false, "Excluded")
-    val filtered = pagesOn && when {
+    // What the browser can do, apart from whether page filtering runs now.
+    val supported = when {
         b.name in untrustedBrowsers -> false
         b.name in filteredBrowsers -> true
         else -> isChromiumBrowser(b.pkg)
     }
-    BrowserFilterRow(b, filtered, if (filtered) "Page filtering" else "DNS only")
+    when {
+        supported && pagesOn && active -> BrowserFilterRow(b, true, "Page filtering")
+        supported -> BrowserFilterRow(b, false, "Supported")
+        else -> BrowserFilterRow(b, false, "DNS only")
+    }
 }
 
-/** A build without the page engine: said plainly, with nothing to set up. */
 @Composable
 private fun Unavailable(onBack: () -> Unit) {
     Column(Modifier.fillMaxSize()) {
         BackBar("Page filtering", onBack)
-        Intro("Not included in this build. Browsers still get DNS filtering.")
+        ScreenNote("Not in this build", Modifier.padding(top = 8.dp))
     }
-}
-
-/** What a sub-screen is for, under its title. */
-@Composable
-private fun Intro(text: String) {
-    Text(text, style = Type.small, color = LocalPalette.current.muted, modifier = Modifier.padding(horizontal = Gutter, vertical = 8.dp))
-}
-
-/** A line of explanation, lined up with the text of the cards around it. */
-@Composable
-private fun Note(text: String, color: Color = LocalPalette.current.muted) {
-    Text(text, style = Type.small, color = color, modifier = Modifier.padding(start = Gutter + 16.dp, end = Gutter + 16.dp, bottom = 8.dp))
 }

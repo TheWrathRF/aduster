@@ -17,7 +17,7 @@ import app.aduster.settings.SettingsJson
 import app.aduster.settings.ThemeMode
 import app.aduster.ui.MainActivity
 import app.aduster.ui.fmt
-import app.aduster.ui.theme.BlackPalette
+import app.aduster.ui.theme.DarkPalette
 import app.aduster.ui.theme.LightPalette
 import app.aduster.vpn.AdusterVpnService
 import kotlinx.serialization.json.Json
@@ -36,13 +36,20 @@ import java.util.TimeZone
 class StatsWidget : AppWidgetProvider() {
     /** The widget's button: what it does, and its words for TalkBack. */
     enum class Control(val label: String, val icon: Int, val action: String, val code: Int) {
-        PAUSE("Pause protection", R.drawable.ic_stat_pause, AdusterVpnService.ACTION_PAUSE, 20),
+        PAUSE("Pause protection until resumed", R.drawable.ic_stat_pause, AdusterVpnService.ACTION_PAUSE, 20),
         RESUME("Resume protection", R.drawable.ic_stat_play, AdusterVpnService.ACTION_RESUME, 21),
     }
 
     override fun onUpdate(context: Context, manager: AppWidgetManager, ids: IntArray) {
         // Called only with widgets on the home screen. Drawn off the main thread: it reads the
         // settings and today's count from disk.
+        placed = true
+        val pending = goAsync()
+        redraws.request({ pending.finish() }) { update(context) }
+    }
+
+    /** Resized: at its narrowest the caption shortens (see [compact]). */
+    override fun onAppWidgetOptionsChanged(context: Context, manager: AppWidgetManager, id: Int, options: android.os.Bundle) {
         placed = true
         val pending = goAsync()
         redraws.request({ pending.finish() }) { update(context) }
@@ -73,14 +80,13 @@ class StatsWidget : AppWidgetProvider() {
             readPausedUntil: () -> Long,
             readBlocked: () -> Long,
             nowMs: () -> Long = System::currentTimeMillis,
-            draw: (running: Boolean, paused: Boolean, big: String, small: String) -> Unit,
+            draw: (running: Boolean, paused: Boolean, blocked: Long) -> Unit,
         ) = synchronized(drawLock) {
             // Read `running` once under the lock so text, color and pause state stay consistent
             // and a later stop/pause always draws last.
             val running = readRunning()
             val paused = running && readPausedUntil() > nowMs()
-            val (big, small) = lines(running, paused, readBlocked())
-            draw(running, paused, big, small)
+            draw(running, paused, readBlocked())
         }
 
         fun update(ctx: Context) {
@@ -93,13 +99,20 @@ class StatsWidget : AppWidgetProvider() {
                 readRunning = { AdusterVpnService.running },
                 readPausedUntil = { AdusterVpnService.pauseEnd() },
                 readBlocked = { blockedToday(ctx) },
-            ) { running, paused, big, small ->
-                val p = if (light(ctx)) LightPalette else BlackPalette
+            ) { running, paused, blocked ->
+                val p = if (light(ctx)) LightPalette else DarkPalette
+                // Each widget by its own width: at the narrowest the caption is shorter.
+                for (id in ids) {
+                val narrow = compact(mgr.getAppWidgetOptions(id)?.getInt(AppWidgetManager.OPTION_APPWIDGET_MIN_WIDTH) ?: 0)
+                val (big, small) = lines(running, paused, blocked, narrow)
                 val views = RemoteViews(ctx.packageName, R.layout.widget_stats).apply {
                     setInt(R.id.widget_root, "setBackgroundResource", if (p.dark) R.drawable.widget_bg else R.drawable.widget_bg_light)
                     setTextViewText(R.id.widget_count, big)
                     setTextColor(R.id.widget_count, (if (paused) p.warn else if (running) p.text else p.muted).toArgb())
                     setTextViewText(R.id.widget_caption, small)
+                    // TalkBack hears the whole caption also when the narrow widget shows "Today".
+                    setContentDescription(R.id.widget_caption, lines(running, paused, blocked, compact = false).second)
+                    setViewVisibility(R.id.widget_dot, if (narrow) android.view.View.GONE else android.view.View.VISIBLE)
                     setTextColor(R.id.widget_caption, p.muted.toArgb())
                     setInt(R.id.widget_dot, "setColorFilter", dot(running, paused, p).toArgb())
                     val control = control(running, paused)
@@ -125,7 +138,8 @@ class StatsWidget : AppWidgetProvider() {
                         PendingIntent.getActivity(ctx, 12, Intent(ctx, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE),
                     )
                 }
-                mgr.updateAppWidget(ids, views)
+                mgr.updateAppWidget(id, views)
+                }
             }
         }
 
@@ -141,12 +155,24 @@ class StatsWidget : AppWidgetProvider() {
             )
         }
 
-        /** The widget's two lines: the count while protected, otherwise the state above the count. */
-        fun lines(running: Boolean, paused: Boolean, blocked: Long): Pair<String, String> = when {
-            running && paused -> "Paused" to "${fmt(blocked)} blocked today"
-            running -> fmt(blocked) to "Blocked today"
-            else -> "Off" to "${fmt(blocked)} blocked today"
+        /**
+         * The widget's two lines: the count while protected, otherwise the state above the count.
+         * [compact]: the narrowest widget, where "Blocked today" does not fit beside the button.
+         */
+        fun lines(running: Boolean, paused: Boolean, blocked: Long, compact: Boolean = false): Pair<String, String> {
+            val day = if (compact) "today" else "blocked today"
+            return when {
+                running && paused -> "Paused" to "${fmt(blocked)} $day"
+                running -> fmt(blocked) to if (compact) "Today" else "Blocked today"
+                else -> "Off" to "${fmt(blocked)} $day"
+            }
         }
+
+        /**
+         * A widget this narrow ([widthDp], the launcher's smallest width for it; 0 when not known)
+         * leaves about 35 dp for the caption beside its button, where "Blocked today" needs 58.
+         */
+        fun compact(widthDp: Int): Boolean = widthDp in 1 until 180
 
         /** The button for the state: Pause while protected, Resume while paused, none while off. */
         fun control(running: Boolean, paused: Boolean): Control? = when {
@@ -165,10 +191,10 @@ class StatsWidget : AppWidgetProvider() {
         /** The app's theme, read from its settings file (a small file; the store's reader is asynchronous). */
         private fun light(ctx: Context): Boolean {
             val theme = runCatching { SettingsJson.decodeFromString(Settings.serializer(), File(ctx.filesDir, "settings.json").readText()).theme }
-                .getOrDefault(ThemeMode.BLACK)
+                .getOrDefault(ThemeMode.DARK)
             return when (theme) {
                 ThemeMode.LIGHT -> true
-                ThemeMode.BLACK -> false
+                ThemeMode.DARK -> false
                 ThemeMode.SYSTEM -> ctx.resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK != Configuration.UI_MODE_NIGHT_YES
             }
         }

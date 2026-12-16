@@ -23,9 +23,8 @@ import app.aduster.ui.settings.PackageFacts
 import app.aduster.ui.settings.appRows
 import app.aduster.ui.settings.shownApps
 import app.aduster.ui.settings.timelineLines
-import app.aduster.ui.theme.blockedTint
+import androidx.compose.ui.graphics.toArgb
 import app.aduster.ui.theme.pastBar
-import app.aduster.ui.theme.radioRing
 import app.aduster.ui.theme.switchEdge
 import app.aduster.vpn.Timeline
 import app.aduster.vpn.realignedPauseEnd
@@ -80,8 +79,8 @@ class UiLogicTest {
         val assistant = shownApps(rows, "assist", background = false, excluded = emptySet()).single()
         assertEquals("com.google.android.apps.bard", assistant.pkg)
         assertFalse(assistant.network)
-        assertEquals("Uses Google's connection: exclude Google", assistant.note)
-        assertEquals("Has no internet access of its own", shownApps(rows, "calc", background = false, excluded = emptySet()).single().note)
+        assertEquals("Uses Google's connection. Exclude Google instead.", assistant.note)
+        assertEquals("No direct internet access", shownApps(rows, "calc", background = false, excluded = emptySet()).single().note)
         assertNull(main.first { it.pkg == "com.android.chrome" }.note)
         // A background part found by search; an excluded one stays listed without the switch.
         assertEquals(listOf("com.google.android.safetycore"), shownApps(rows, "safety", background = false, excluded = emptySet()).map { it.pkg })
@@ -99,6 +98,15 @@ class UiLogicTest {
         // found and switched back.
         val gone = PackageFacts("com.example.gone", "Gone", system = false, uid = 10300, internet = false, launchable = false)
         assertTrue("com.example.gone" in pkgs(shownApps(appRows(facts + gone, keep = setOf("com.example.gone")), "", background = false, excluded = setOf("com.example.gone"))))
+        // Excluding an app takes every package of its shared UID along (Android excludes by UID).
+        val a = app.aduster.ui.InstalledApp("com.a", "A", false, 10_300)
+        val b = app.aduster.ui.InstalledApp("com.b", "B", false, 10_300)
+        val c = app.aduster.ui.InstalledApp("com.c", "C", false, 10_301)
+        val shared = listOf(a, b, c)
+        assertEquals(setOf("com.a", "com.b"), app.aduster.ui.settings.withSharedUid(emptySet(), a, true, shared))
+        assertEquals(setOf("com.c"), app.aduster.ui.settings.withSharedUid(setOf("com.a", "com.b", "com.c"), b, false, shared))
+        assertTrue(app.aduster.ui.settings.uidExcluded(b, setOf("com.a"), listOf(a, b)))
+        assertFalse(app.aduster.ui.settings.uidExcluded(b, emptySet(), listOf(a, b)))
     }
 
     @Test
@@ -205,20 +213,12 @@ class UiLogicTest {
         assertEquals(7, historySlots(listOf(DayStat(50, 1, 1)), DayStat(100, 5, 1), slots = 7).size)
     }
 
-    /**
-     * Home's numbers: the percentage is of the lookup count shown beside it, and the lookups
-     * blocked plus the browser blocks shown are the status card's "blocked today".
-     */
+    /** Home's DNS and browser-page counts add up to today's total blocked count. */
     @Test
     fun homeNumbersAgree() {
         val s = Stats.parse("""{"running":true,"queries":1047,"blocked":895,"dns_queries":1000,"dns_blocked":180}""", running = true)
-        assertEquals("18% of 1,000 requests, plus 715 in browser pages", app.aduster.ui.home.requestShare(s, pages = true))
+        assertEquals(715L, s.blockedInBrowsers)
         assertEquals(s.blocked, s.dnsBlocked + s.blockedInBrowsers)
-        // A build without the page engine has nothing to count in browsers.
-        val public = Stats.parse("""{"running":true,"queries":1000,"blocked":180,"dns_queries":1000,"dns_blocked":180}""", running = true)
-        assertEquals("18% of 1,000 requests", app.aduster.ui.home.requestShare(public, pages = false))
-        val one = Stats.parse("""{"running":true,"queries":1,"blocked":0,"dns_queries":1,"dns_blocked":0}""", running = true)
-        assertEquals("0% of 1 request", app.aduster.ui.home.requestShare(one, pages = false))
     }
 
     /**
@@ -307,27 +307,44 @@ class UiLogicTest {
         assertEquals(1, app.aduster.ui.log.freshRows(lines, seenSeq = 11))
         assertEquals(0, app.aduster.ui.log.freshRows(lines, seenSeq = 12))
         assertEquals(3, app.aduster.ui.log.freshRows(lines, seenSeq = 6))
+        // Log days are listed newest first, once each.
+        assertEquals(2, app.aduster.ui.log.logDays(days).size)
     }
 
-    /** A Log row says what happened in a word, and its second line names the app with the page or the list. */
+    /** A Log row says what happened in a word, tones each outcome, and names the page when blocked in one. */
     @Test
     fun logRowWords() {
         fun q(a: QueryAction, qtype: Int = 1, list: String? = null, page: String? = null) =
             app.aduster.ui.log.LogLine.Query(listOf(LogItem(1, 0, "ads.test", qtype, 10, a, null, list, 0, page = page)))
         assertEquals("Blocked", app.aduster.ui.log.statusWord(q(QueryAction.BLOCKED)))
         assertEquals("Blocked", app.aduster.ui.log.statusWord(q(QueryAction.BLOCKED_CNAME)))
-        assertEquals("Page", app.aduster.ui.log.statusWord(q(QueryAction.FILTERED, qtype = 0, page = "news.test")))
+        assertEquals("Filtered", app.aduster.ui.log.statusWord(q(QueryAction.FILTERED, qtype = 0, page = "news.test")))
+        assertEquals("IPv4 only", app.aduster.ui.log.statusWord(q(QueryAction.NO_IPV6, qtype = 28)))
         assertEquals("Failed", app.aduster.ui.log.statusWord(q(QueryAction.FAILED)))
-        assertEquals("Cached", app.aduster.ui.log.statusWord(q(QueryAction.CACHE)))
-        assertEquals("Cached", app.aduster.ui.log.statusWord(q(QueryAction.STALE)))
-        assertEquals("", app.aduster.ui.log.statusWord(q(QueryAction.UPSTREAM)))
-        assertEquals("Chrome on news.test", app.aduster.ui.log.secondLine(q(QueryAction.FILTERED, qtype = 0, page = "news.test"), "Chrome"))
-        assertEquals("Chrome", app.aduster.ui.log.secondLine(q(QueryAction.FILTERED, qtype = 0, page = "ads.test"), "Chrome"))
-        assertEquals("Chrome, HaGeZi Pro", app.aduster.ui.log.secondLine(q(QueryAction.BLOCKED, list = "HaGeZi Pro"), "Chrome"))
-        assertEquals("Chrome", app.aduster.ui.log.secondLine(q(QueryAction.UPSTREAM, list = "x"), "Chrome"))
-        // The engines record a list's id: the row names the list.
+        assertEquals("Allowed", app.aduster.ui.log.statusWord(q(QueryAction.CACHE)))
+        assertEquals("Allowed", app.aduster.ui.log.statusWord(q(QueryAction.STALE)))
+        assertEquals("Allowed", app.aduster.ui.log.statusWord(q(QueryAction.UPSTREAM)))
+        assertEquals("Allowed", app.aduster.ui.log.rowTag(QueryAction.CACHE))
+        val speechAllowed = app.aduster.ui.log.logRowSpeech(q(QueryAction.UPSTREAM), "Chrome")
+        assertTrue("speaks Allowed: $speechAllowed", "Allowed" in speechAllowed && "Resolved" !in speechAllowed)
+        val speechFiltered = app.aduster.ui.log.logRowSpeech(q(QueryAction.FILTERED, qtype = 0, page = "news.test"), "Chrome")
+        assertTrue("speaks page block and host: $speechFiltered", "Blocked in a page" in speechFiltered && "Chrome on news.test" in speechFiltered)
+        val multiBlocked = app.aduster.ui.log.LogLine.Query(List(3) { LogItem(it.toLong(), 0, "ads.test", 1, 10, QueryAction.BLOCKED, null, null, 0) })
+        val speechBlocked = app.aduster.ui.log.logRowSpeech(multiBlocked, "Chrome")
+        assertEquals("Blocked spoken once: $speechBlocked", 1, Regex("Blocked").findAll(speechBlocked).count())
+        assertTrue("count spoken: $speechBlocked", "3 times" in speechBlocked)
+        assertEquals(1f, app.aduster.ui.navLabelScale(70f, 79f), 0.001f)
+        assertTrue("narrow tab shrinks", app.aduster.ui.navLabelScale(88f, 79f) < 0.91f && app.aduster.ui.navLabelScale(88f, 79f) > 0.88f)
+        assertEquals(app.aduster.ui.log.Tone.BLOCKED, app.aduster.ui.log.decisionTone(QueryAction.FILTERED))
+        assertEquals(app.aduster.ui.log.Tone.QUIET, app.aduster.ui.log.decisionTone(QueryAction.NO_IPV6))
+        assertEquals(app.aduster.ui.log.Tone.ALLOWED, app.aduster.ui.log.decisionTone(QueryAction.UPSTREAM))
+        assertEquals(app.aduster.ui.log.Tone.WARN, app.aduster.ui.log.decisionTone(QueryAction.FAILED))
+        assertEquals("Domain copied", app.aduster.ui.log.COPIED)
+        assertEquals("news.test", app.aduster.ui.log.logPageHost(q(QueryAction.FILTERED, qtype = 0, page = "news.test").e))
+        assertEquals(null, app.aduster.ui.log.logPageHost(q(QueryAction.FILTERED, qtype = 0, page = "ads.test").e))
+        assertEquals(null, app.aduster.ui.log.logPageHost(q(QueryAction.BLOCKED, list = "hagezi-pro").e))
         val s = Settings()
-        assertEquals("Chrome, HaGeZi Multi PRO", app.aduster.ui.log.secondLine(q(QueryAction.BLOCKED, list = "hagezi-pro"), "Chrome") { app.aduster.ui.log.listLabel(it, s) })
+        assertEquals("HaGeZi Multi PRO", app.aduster.ui.log.listLabel("hagezi-pro", s))
         assertEquals("My rules", app.aduster.ui.log.listLabel("user", s))
         assertEquals("unknown-list", app.aduster.ui.log.listLabel("unknown-list", s))
     }
@@ -349,10 +366,11 @@ class UiLogicTest {
         val all = listOf(dnsBlocked, pageBlocked, connection, browserLookup, failed)
         assertTrue(all.all { keep(it) })
         assertEquals(listOf(true, true, false, false, false), all.map { keep(it, kind = 1) })
-        assertEquals(listOf(false, false, true, true, false), all.map { keep(it, kind = 2) })
+        assertEquals(listOf(false, true, false, false, false), all.map { keep(it, kind = 2) })
+        assertEquals(listOf(false, false, true, true, false), all.map { keep(it, kind = 3) })
         // Blocked in browsers; allowed in pages (the browsers' connections).
         assertEquals(listOf(false, true, false, false, false), all.map { keep(it, kind = 1, inBrowsers = true) })
-        assertEquals(listOf(false, false, true, false, false), all.map { keep(it, kind = 2, pages = true) })
+        assertEquals(listOf(false, false, true, false, false), all.map { keep(it, kind = 3, pages = true) })
         assertEquals(listOf(true, false, false, false, true), all.map { keep(it, only = 10) })
         assertTrue(keep(browserLookup, query = "brow") && keep(browserLookup, query = "NEWS ") && !keep(dnsBlocked, query = "news"))
         // Markers divide the list whatever the view, but not a search or one app's rows.
@@ -411,13 +429,17 @@ class UiLogicTest {
         assertTrue(app.aduster.ui.settings.installStep("Aduster_CA (1).crt").contains("Aduster_CA (1).crt"))
     }
 
-    /** The widget shows the state, and the count in sentence case. */
+    /** The widget shows the state, and shortens its caption cleanly at narrow widths. */
     @Test
     fun widgetShowsTheState() {
         val w = app.aduster.widget.StatsWidget
         assertEquals("1,234" to "Blocked today", w.lines(running = true, paused = false, blocked = 1234))
         assertEquals("Paused" to "1,234 blocked today", w.lines(running = true, paused = true, blocked = 1234))
         assertEquals("Off" to "0 blocked today", w.lines(running = false, paused = false, blocked = 0))
+        assertTrue(w.compact(130))
+        assertFalse(w.compact(250))
+        assertEquals("1,204" to "Today", w.lines(running = true, paused = false, blocked = 1204, compact = true))
+        assertEquals("Paused" to "1,204 today", w.lines(running = true, paused = true, blocked = 1204, compact = true))
     }
 
     /**
@@ -431,9 +453,9 @@ class UiLogicTest {
         assertEquals(app.aduster.widget.StatsWidget.Control.PAUSE, w.control(running = true, paused = false))
         assertEquals(app.aduster.widget.StatsWidget.Control.RESUME, w.control(running = true, paused = true))
         assertEquals(null, w.control(running = false, paused = false))
-        assertEquals("Pause protection", app.aduster.widget.StatsWidget.Control.PAUSE.label)
+        assertEquals("Pause protection until resumed", app.aduster.widget.StatsWidget.Control.PAUSE.label)
         assertEquals("Resume protection", app.aduster.widget.StatsWidget.Control.RESUME.label)
-        val p = app.aduster.ui.theme.BlackPalette
+        val p = app.aduster.ui.theme.DarkPalette
         assertEquals(p.accent, w.dot(running = true, paused = false, p))
         assertEquals(p.warn, w.dot(running = true, paused = true, p))
         assertEquals(p.muted, w.dot(running = false, paused = false, p))
@@ -454,9 +476,9 @@ class UiLogicTest {
             readRunning = { (++reads) == 1 },
             readPausedUntil = { 0L },
             readBlocked = { 10L },
-        ) { running, _, big, _ ->
+        ) { running, paused, blocked ->
             drawnRunning = running
-            drawnBig = big
+            drawnBig = w.lines(running, paused, blocked).first
         }
         assertEquals("running must be read once", 1, reads)
         assertEquals(true, drawnRunning)
@@ -473,10 +495,10 @@ class UiLogicTest {
                 readRunning = { isRunning.get() },
                 readPausedUntil = { 0L },
                 readBlocked = { 10L },
-            ) { _, _, big, _ ->
+            ) { running, paused, blocked ->
                 inDraw.countDown()
                 release.await(5, java.util.concurrent.TimeUnit.SECONDS)
-                applied += big
+                applied += w.lines(running, paused, blocked).first
             }
         }
         t1.start()
@@ -487,8 +509,8 @@ class UiLogicTest {
                 readRunning = { isRunning.get() },
                 readPausedUntil = { 0L },
                 readBlocked = { 10L },
-            ) { _, _, big, _ ->
-                applied += big
+            ) { running, paused, blocked ->
+                applied += w.lines(running, paused, blocked).first
             }
         }
         t2.start()
@@ -507,7 +529,7 @@ class UiLogicTest {
     fun statsCarryDnsAndPageCounts() {
         val s = Stats.parse("""{"running":true,"queries":10,"blocked":6,"dns_queries":4,"dns_blocked":1,"top_blocked":[["x.com",5]],"top_blocked_page_counts":[["x.com",3]],"https_state":"ca_untrusted"}""", running = false)
         assertTrue(s.running)
-        assertEquals(0.25, s.dnsRatio, 1e-9)
+        assertEquals(5L, s.blockedInBrowsers)
         assertEquals(3L, s.inPages["x.com"])
         assertEquals("ca_untrusted", s.httpsState)
     }
@@ -566,7 +588,7 @@ class UiLogicTest {
         val file = SettingsBackup.encode(Settings(httpsFiltering = true, httpsExclusions = "bank.example"))
         val public = SettingsBackup.decode(file, Settings(), pages = false)!!.summary
         assertTrue(public.toString(), public.none { it.contains("page", ignoreCase = true) || it.contains("decrypt") })
-        assertTrue(SettingsBackup.decode(file, Settings(), pages = true)!!.summary.any { it.contains("Page filtering: on (now off)") })
+        assertTrue(SettingsBackup.decode(file, Settings(), pages = true)!!.summary.any { it.contains("Page filtering: off → on") })
     }
 
     /**
@@ -595,7 +617,7 @@ class UiLogicTest {
         val swapped = SettingsBackup.encode(Settings(excludedApps = setOf("p.a", "p.b", "p.c", "p.x", "p.y"), httpsExclusions = "bank.example\nother.example"))
         val lines = SettingsBackup.decode(swapped, now) { it.removePrefix("p.").uppercase() }!!.summary
         assertTrue(lines.toString(), "Excluded apps: adds X, Y; removes D, E" in lines)
-        assertTrue(lines.toString(), "Never-decrypted sites of your own: adds other.example; removes shop.example" in lines)
+        assertTrue(lines.toString(), "Never decrypted: adds other.example; removes shop.example" in lines)
     }
 
     /**
@@ -613,12 +635,34 @@ class UiLogicTest {
             ),
         )
         val lines = SettingsBackup.decode(file, Settings())!!.summary
-        assertTrue(lines.toString(), "0 custom lists, 1 list switch" in lines)
-        assertTrue(lines.toString(), "DNS server: https://dns.other.example/q (now Network default)" in lines)
-        assertTrue(lines.toString(), "Block DNS bypass: off (now on)" in lines)
-        assertTrue(lines.toString(), "1 rule of your own (now 0)" in lines)
+        assertTrue(lines.toString(), "0 custom lists, 1 list override" in lines)
+        assertTrue(lines.toString(), "DNS server: Network default → https://dns.other.example/q" in lines)
+        assertTrue(lines.toString(), "Block DNS bypass: on → off" in lines)
+        assertTrue(lines.toString(), "My rules: 0 → 1 (1 added, 0 removed)" in lines)
         // What does not change is not listed as a change.
         assertTrue(lines.toString(), lines.none { it.startsWith("Reply to blocked lookups") })
+        // Rules replaced at the same count still report added and removed counts, including duplicates.
+        fun ruleSummary(cur: String, next: String) =
+            (SettingsBackup.read(SettingsBackup.encode(Settings(userRules = next)), Settings(userRules = cur)) as SettingsBackup.Read.Ok).preview.summary.first()
+        assertEquals("My rules: 2 → 2 (2 added, 2 removed)", ruleSummary("||a.example^\n||b.example^", "||c.example^\n||d.example^"))
+        assertEquals("My rules: 2 → 1 (0 added, 1 removed)", ruleSummary("||a.example^\n||a.example^", "||a.example^"))
+        assertEquals("My rules: 2 → 2 (1 added, 1 removed)", ruleSummary("||a.example^\n||a.example^", "||a.example^\n||b.example^"))
+        // Undo import checks whether settings changed after the import, ignoring runtime enabled/pause flags.
+        val imported = Settings(userRules = "||a.example^", enabled = true)
+        assertFalse(SettingsBackup.changedSinceImport(imported.copy(enabled = false, pausedUntil = 99), imported))
+        assertTrue(SettingsBackup.changedSinceImport(imported.copy(upstream = "quad9-doh"), imported))
+        assertTrue(SettingsBackup.importClearsLog(Settings(logEnabled = true), Settings(logEnabled = false)))
+        assertFalse(SettingsBackup.importClearsLog(Settings(logEnabled = false), Settings(logEnabled = false)))
+        // Stream reader distinguishes oversized, unreadable, non-settings, and valid streams.
+        val big = object : java.io.InputStream() {
+            override fun read(): Int = 'a'.code
+            override fun read(b: ByteArray, off: Int, len: Int): Int { java.util.Arrays.fill(b, off, off + len, 'a'.code.toByte()); return len }
+        }
+        assertEquals(SettingsBackup.Read.TooLarge, SettingsBackup.readStream({ big }, Settings()))
+        assertEquals(SettingsBackup.Read.Unreadable, SettingsBackup.readStream({ throw java.io.IOException("gone") }, Settings()))
+        assertEquals(SettingsBackup.Read.Unreadable, SettingsBackup.readStream({ null }, Settings()))
+        assertEquals(SettingsBackup.Read.NotSettings, SettingsBackup.readStream({ "{\"engine\":1}".byteInputStream() }, Settings()))
+        assertTrue(SettingsBackup.readStream({ file.byteInputStream() }, Settings()) is SettingsBackup.Read.Ok)
     }
 
     /** Counts read as words do: one rule, two rules, a thousand with its separator. */
@@ -732,8 +776,8 @@ class UiLogicTest {
     fun savedReportsAreMatchedByTheirName() {
         assertEquals("Aduster\\_report\\_", app.aduster.vpn.Reports.likeLiteral("Aduster_report_"))
         assertEquals("a\\%b\\\\c", app.aduster.vpn.Reports.likeLiteral("a%b\\c"))
-        assertTrue(app.aduster.vpn.Reports.deletedText(0).contains("earlier install"))
-        assertEquals("Deleted 1 report", app.aduster.vpn.Reports.deletedText(1))
+        assertTrue(app.aduster.vpn.Reports.deletedText(app.aduster.vpn.Reports.DeleteResult.Empty).contains("Older copies"))
+        assertEquals("Deleted 1 report", app.aduster.vpn.Reports.deletedText(app.aduster.vpn.Reports.DeleteResult.Deleted(1)))
     }
 
     /** The IPv4-only switch reaches the DNS engine's config, and its Log rows are named. */
@@ -783,7 +827,7 @@ class UiLogicTest {
         val file = SettingsBackup.encode(Settings(customLists = lists))
         val read = SettingsBackup.read(file, Settings()) as SettingsBackup.Read.Ok
         assertEquals(listOf(good, upper), read.preview.settings.customLists)
-        assertTrue(read.preview.summary.toString(), read.preview.summary.any { it.startsWith("3 custom lists left out") })
+        assertTrue(read.preview.summary.toString(), read.preview.summary.any { it.startsWith("Skipped 3 custom lists") })
     }
 
     /**
@@ -856,7 +900,7 @@ class UiLogicTest {
         val file = SettingsBackup.encode(Settings(upstream = "custom", customUpstream = bad))
         val read = SettingsBackup.read(file, current) as SettingsBackup.Read.Ok
         assertEquals("quad9-doh", read.preview.settings.upstream)
-        assertTrue(read.preview.summary.toString(), read.preview.summary.any { it.startsWith("DNS server: kept") })
+        assertTrue(read.preview.summary.toString(), read.preview.summary.any { it == "Kept your DNS server (backup address is invalid)" })
     }
 
     /** An import file is read up to 2 MiB; a larger one is not a settings file and is not read whole into memory. */
@@ -940,6 +984,14 @@ class UiLogicTest {
         // Newest first.
         assertEquals(listOf(true, false, false, false), lines.map { it.third })
         assertTrue(lines.last().first.startsWith("Paused") && !lines.last().first.contains("since"))
+        // Resumes render cleanly for both legacy text and coded entries; a lone turned-off resume is titled "Turned off".
+        fun resumeDetail(vararg es: Timeline.Entry) = timelineLines(es.toList()).first().second
+        assertTrue(resumeDetail(Timeline.Entry(1, Timeline.PAUSED, "for 5 min"), Timeline.Entry(2, Timeline.RESUMED, "turned off", "off")).endsWith("for 5 min, turned off"))
+        assertTrue(resumeDetail(Timeline.Entry(1, Timeline.PAUSED, "for 5 min"), Timeline.Entry(2, Timeline.RESUMED, "the pause ran out")).endsWith("resumed automatically"))
+        assertTrue(resumeDetail(Timeline.Entry(1, Timeline.PAUSED, "for 5 min"), Timeline.Entry(2, Timeline.RESUMED, "by you", "user")).endsWith("resumed manually"))
+        val lone = timelineLines(listOf(Timeline.Entry(2, Timeline.RESUMED, "turned off", "off"))).single()
+        assertEquals("Turned off", lone.first)
+        assertFalse(lone.second, "resumed" in lone.second)
     }
 
     @Test
@@ -957,7 +1009,7 @@ class UiLogicTest {
         )
         // Newest first: the pause and its resume, Started, Stopped, the pause before the stop.
         assertEquals(listOf("Paused", "Started", "Stopped", "Paused"), lines.map { it.first.substringBefore(' ') })
-        assertTrue(lines[0].second.contains("still paused") && lines[0].second.contains("resumed by you"))
+        assertTrue(lines[0].second.contains("still paused") && lines[0].second.contains("resumed manually"))
         assertFalse(lines[3].second, lines[3].second.contains("turned off"))
     }
 
@@ -1008,15 +1060,15 @@ class UiLogicTest {
         assertEquals("ca_missing", blocker(true, true, true, false, false))
         assertEquals("ca_untrusted", blocker(true, true, true, true, false))
         assertNull(blocker(true, true, true, true, true))
-        assertEquals("No page filtering in this build", app.aduster.ui.home.httpsProblem("unavailable"))
+        assertEquals("Not in this build", app.aduster.ui.home.httpsProblem("unavailable"))
         assertEquals("Certificate not installed", app.aduster.ui.home.httpsProblem("ca_missing"))
     }
 
     /** WCAG AA for body text: every text colour of both themes on every surface text sits on. */
     @Test
     fun textContrastAtLeast4point5() {
-        for (p in listOf(app.aduster.ui.theme.BlackPalette, app.aduster.ui.theme.LightPalette)) {
-            val theme = if (p.dark) "black" else "light"
+        for (p in listOf(app.aduster.ui.theme.DarkPalette, app.aduster.ui.theme.LightPalette)) {
+            val theme = if (p.dark) "dark" else "light"
             val inks = listOf("text" to p.text, "text2" to p.text2, "muted" to p.muted, "warn" to p.warn, "accent" to p.accent, "blocked" to p.blocked)
             val surfaces = listOf("bg" to p.bg, "surface" to p.surface, "surfaceHigh" to p.surfaceHigh, "tone" to p.tone)
             for ((name, ink) in inks) {
@@ -1025,17 +1077,13 @@ class UiLogicTest {
                     assertTrue("$theme $name on $under: ${"%.2f".format(ratio)}", ratio >= 4.5)
                 }
             }
-            // Filled buttons: the accent, and amber for Resume and destructive dialog actions.
-            for ((name, fill) in listOf("accent" to p.accent, "warn" to p.warn)) {
+            // Filled buttons: accent, warn, destructive coral (blocked), and inverted text/bg (Resume).
+            for ((name, fill) in listOf("accent" to p.accent, "warn" to p.warn, "blocked" to p.blocked)) {
                 val ratio = contrast(p.onAccent, fill)
                 assertTrue("$theme onAccent on $name: ${"%.2f".format(ratio)}", ratio >= 4.5)
             }
-            // A blocked row of the Log is tinted: its texts keep their contrast on the tint.
-            val tint = over(p.blockedTint(), p.bg)
-            for ((name, ink) in listOf("text" to p.text, "text2" to p.text2, "muted" to p.muted, "blocked" to p.blocked)) {
-                val ratio = contrast(ink, tint)
-                assertTrue("$theme $name on a blocked row: ${"%.2f".format(ratio)}", ratio >= 4.5)
-            }
+            val resumeRatio = contrast(p.bg, p.text)
+            assertTrue("$theme bg on text (Resume): ${"%.2f".format(resumeRatio)}", resumeRatio >= 4.5)
             // Material's parts take the palette, not the wallpaper; its dialogs sit on the card colour.
             val scheme = app.aduster.ui.theme.colorScheme(p)
             assertEquals(p.accent, scheme.primary)
@@ -1070,8 +1118,13 @@ class UiLogicTest {
             rows("""{"https_active":true,"https_untrusted_uids":[10300],"https_browsers":{"10300":"Some Browser"}}"""),
         )
         assertEquals(
-            listOf("Private DNS bypasses protection" to "DIAGNOSTICS", "Block connections without VPN is on" to "VPN_SETTINGS"),
+            listOf("Strict Private DNS bypasses filtering" to "PRIVATE_DNS", "Block connections without VPN is on" to "VPN_SETTINGS"),
             rows("""{"running":false,"private_dns_strict":true,"lockdown":true}""", running = false),
+        )
+        // Strict Private DNS detected from system settings surfaces even while protection is off.
+        assertEquals(
+            listOf("Strict Private DNS bypasses filtering" to "PRIVATE_DNS"),
+            app.aduster.ui.home.homeWarnings(Stats.EMPTY, httpsOn = false, privateDnsStrict = true).map { it.text to it.fix.name },
         )
         // A modified copy that refuses to start says so on Home, with where the real one is,
         // not only in a notification that offered a retry.
@@ -1106,60 +1159,62 @@ class UiLogicTest {
         assertTrue(app.aduster.ui.filters.tabGroups(app.aduster.ui.filters.FilterTab.DNS, all, null, true).none { it.first == app.aduster.filters.Group.DEVICE })
     }
 
-    /** A group's segments: 10 dp outside, 5 dp where two meet; a single row is round all over. */
+    /** A group is one inset card: 16 dp corners outside, square where two rows meet; a single row is round all over. */
     @Test
     fun groupSegmentCorners() {
         fun shape(top: Int, bottom: Int) = androidx.compose.foundation.shape.RoundedCornerShape(top.dp, top.dp, bottom.dp, bottom.dp)
-        assertEquals(shape(10, 10), segmentShape(0, 1))
-        assertEquals(shape(10, 5), segmentShape(0, 3))
-        assertEquals(shape(5, 5), segmentShape(1, 3))
-        assertEquals(shape(5, 10), segmentShape(2, 3))
+        assertEquals(shape(16, 16), segmentShape(0, 1))
+        assertEquals(shape(16, 0), segmentShape(0, 3))
+        assertEquals(shape(0, 0), segmentShape(1, 3))
+        assertEquals(shape(0, 16), segmentShape(2, 3))
     }
 
     /**
-     * WCAG's 3:1 for graphics that carry meaning: a past day's bar in Home's chart against its
-     * track and the card around it, a top list's share line against its track, an unchecked
-     * switch's edge against the row and the page.
+     * WCAG's 3:1 for non-text graphics and control edges: past bars in Home's week chart,
+     * today's bar, unchecked switch edges, and outlined control borders.
      */
     @Test
     fun graphicsContrastAtLeast3() {
-        for (p in listOf(app.aduster.ui.theme.BlackPalette, app.aduster.ui.theme.LightPalette)) {
-            val theme = if (p.dark) "black" else "light"
+        for (p in listOf(app.aduster.ui.theme.DarkPalette, app.aduster.ui.theme.LightPalette)) {
+            val theme = if (p.dark) "dark" else "light"
             val checks = listOf(
-                "past bar on its track" to contrast(over(p.pastBar(), p.surfaceHigh), p.surfaceHigh),
-                "past bar on the card" to contrast(over(p.pastBar(), p.surfaceHigh), p.surface),
-                "today's bar on its track" to contrast(p.accent, p.surfaceHigh),
-                "today's share bar on its track" to contrast(p.blocked, p.surfaceHigh),
+                "past bar on the page" to contrast(p.pastBar(), p.bg),
+                "past bar on the card" to contrast(p.pastBar(), p.surface),
+                "past bar on the header" to contrast(p.pastBar(), p.tone),
+                "today's bar on the page" to contrast(p.accent, p.bg),
+                "today's bar on the card" to contrast(p.accent, p.surface),
                 "switch edge on a row" to contrast(p.switchEdge, p.surface),
                 "switch edge on the page" to contrast(p.switchEdge, p.bg),
-                "unselected radio ring in a dialog" to contrast(p.radioRing, p.surface),
-                "a blocked row's bar on its tint" to contrast(p.blocked, over(p.blockedTint(), p.bg)),
-            )
+            ) + listOf("bg" to p.bg, "surface" to p.surface, "tone" to p.tone, "surfaceHigh" to p.surfaceHigh).map { (under, bg) ->
+                "control edge on $under" to contrast(p.edge, bg)
+            }
             for ((what, ratio) in checks) assertTrue("$theme $what: ${"%.2f".format(ratio)}", ratio >= 3.0)
         }
+        // The light theme's off switch: its white thumb is set apart from the light track by its edge.
+        val edge = contrast(app.aduster.ui.common.OffThumbEdgeLight, app.aduster.ui.common.OffTrackLight)
+        assertTrue("light off-switch thumb edge on its track: ${"%.2f".format(edge)}", edge >= 3.0)
     }
 
-    /** Filters' header: an update whose downloads failed says so, never just "updated". */
+    /** Graphite & Signal Teal palette tokens and backward-compatible Dark theme serialization. */
     @Test
-    fun filtersHeaderSaysWhenDownloadsFailed() {
-        val now = 10_000_000L
-        val ok = app.aduster.filters.ListMeta()
-        val bad = app.aduster.filters.ListMeta(error = "HTTP 500")
-        fun line(vararg lists: Pair<String, app.aduster.filters.ListMeta>, inUse: List<String> = lists.map { it.first }) =
-            app.aduster.ui.filters.updateLine(app.aduster.filters.FilterMeta(lists = mapOf(*lists), lastRun = now - 30_000), inUse, now).replace('\u00A0', ' ')
-        assertEquals("updated just now", line("a" to ok, "b" to ok))
-        assertEquals("updated just now, 1 list failed", line("a" to bad, "b" to ok))
-        assertEquals("checked just now, 2 lists failed", line("a" to bad, "b" to bad))
-        // A list no longer in use (switched off, removed) does not count, though its meta is still there.
-        assertEquals("updated just now", line("a" to ok, "gone" to bad, inUse = listOf("a")))
-        assertEquals("not updated yet", app.aduster.ui.filters.updateLine(app.aduster.filters.FilterMeta(), listOf("a"), now))
-    }
-
-    /** Home's Rules row: when the lists were last checked, as Filters says, not when they last changed. */
-    @Test
-    fun homeRulesAgeIsTheLastCheck() {
-        assertEquals(9L, app.aduster.ui.home.rulesAge(app.aduster.filters.FilterMeta(compiledAt = 5, lastRun = 9)))
-        assertEquals(5L, app.aduster.ui.home.rulesAge(app.aduster.filters.FilterMeta(compiledAt = 5)))
+    fun paletteIsGraphiteAndSignalTeal() {
+        fun hex(c: androidx.compose.ui.graphics.Color) = "%06X".format(c.toArgb() and 0xFFFFFF)
+        val d = app.aduster.ui.theme.DarkPalette
+        assertEquals(
+            listOf("0E0F13", "171920", "13151B", "22252E", "F1F2F5", "9CA1AE", "828998", "5ED4C7", "0B1918", "EB7B6E", "FFB547"),
+            listOf(d.bg, d.surface, d.tone, d.line, d.text, d.text2, d.muted, d.accent, d.onAccent, d.blocked, d.warn).map(::hex),
+        )
+        val l = app.aduster.ui.theme.LightPalette
+        assertEquals(
+            listOf("F4F5F7", "FFFFFF", "EAEDF2", "E4E6EC", "14161B", "525866", "5E6575", "0F766E", "FFFFFF", "BF3D2F", "9A5900"),
+            listOf(l.bg, l.surface, l.tone, l.line, l.text, l.text2, l.muted, l.accent, l.onAccent, l.blocked, l.warn).map(::hex),
+        )
+        // Stored name stays "black" so existing installs keep Dark.
+        assertEquals("Dark", app.aduster.settings.ThemeMode.DARK.label)
+        assertEquals(
+            app.aduster.settings.ThemeMode.DARK,
+            kotlinx.serialization.json.Json.decodeFromString(app.aduster.settings.ThemeMode.serializer(), "\"black\""),
+        )
     }
 
     /** Home says why protection is off when the user did not turn it off. */
@@ -1225,13 +1280,6 @@ class UiLogicTest {
         assertNull(app.aduster.settings.salvageSettings("[1,2]"))
         assertNull(app.aduster.settings.salvageSettings("not json"))
     }
-
-    private fun over(fg: androidx.compose.ui.graphics.Color, bg: androidx.compose.ui.graphics.Color) =
-        androidx.compose.ui.graphics.Color(
-            fg.red * fg.alpha + bg.red * (1 - fg.alpha),
-            fg.green * fg.alpha + bg.green * (1 - fg.alpha),
-            fg.blue * fg.alpha + bg.blue * (1 - fg.alpha),
-        )
 
     private fun contrast(a: androidx.compose.ui.graphics.Color, b: androidx.compose.ui.graphics.Color): Double {
         fun lum(c: androidx.compose.ui.graphics.Color): Double {

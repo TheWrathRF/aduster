@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- The widget's Pause / Resume button: a circle in the app's raised surface colour. -->
+<!-- The widget's Pause / Resume button: a circle filled slightly darker than the light card surface. -->
 <shape xmlns:android="http://schemas.android.com/apk/res/android" android:shape="oval">
-    <solid android:color="#FFE6E8EF" />
+    <solid android:color="#FFE4E7EE" />
 </shape>

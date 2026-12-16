@@ -28,7 +28,7 @@ fun appRows(facts: List<PackageFacts>, keep: Set<String> = emptySet()): List<Ins
         val note = if (network) {
             null
         } else {
-            CARRIERS[f.pkg]?.let { byPkg[it] }?.takeIf { it.internet }?.let { "Uses ${it.label}'s connection: exclude ${it.label}" } ?: "Has no internet access of its own"
+            CARRIERS[f.pkg]?.let { byPkg[it] }?.takeIf { it.internet }?.let { "Uses ${it.label}'s connection. Exclude ${it.label} instead." } ?: "No direct internet access"
         }
         InstalledApp(f.pkg, f.label, f.system, f.uid, launchable = f.launchable, network = network, note = note)
     }.sortedBy { it.label.lowercase() }

@@ -64,4 +64,18 @@ class ReportsTest {
         failing.of("/x.apk", 1, 1) { tries++; "" }
         assertEquals(2, tries)
     }
+
+    /** Failed report deletion is reported as a failure, never as "no reports". */
+    @Test
+    fun failedReportDeletionIsReported() {
+        assertEquals(Reports.DeleteResult.Deleted(3), Reports.deleteResultOf { 3 })
+        assertEquals(Reports.DeleteResult.Empty, Reports.deleteResultOf { 0 })
+        assertEquals(Reports.DeleteResult.Failed, Reports.deleteResultOf { throw SecurityException("no") })
+        assertEquals(Reports.DeleteResult.Failed, Reports.deleteResultOf { -1 })
+        assertEquals(Reports.DeleteResult.Failed, Reports.deleteResultOf(delete = { 0 }, remaining = { 2 }))
+        assertEquals(Reports.DeleteResult.Empty, Reports.deleteResultOf(delete = { 0 }, remaining = { 0 }))
+        assertEquals("Could not delete reports. Check Downloads.", Reports.deletedText(Reports.DeleteResult.Failed))
+        assertEquals("Deleted 1 report", Reports.deletedText(Reports.DeleteResult.Deleted(1)))
+        assertEquals("No reports from this install. Older copies may remain in Downloads.", Reports.deletedText(Reports.DeleteResult.Empty))
+    }
 }

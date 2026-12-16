@@ -432,6 +432,8 @@ class AdusterVpnService : VpnService() {
     private var loadedUserRules: String? = null
     /** The card's current id ([Notifications.ID_PROTECTION] or its alternate) and when it was first posted. */
     private val card = CardState(Notifications.ID_PROTECTION, Notifications.ID_PROTECTION_ALT)
+    /** Last observed system night-mode bits so the Follow-system widget redraws immediately on toggle. */
+    private var nightMode = android.content.res.Configuration.UI_MODE_NIGHT_UNDEFINED
 
     private val receiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
@@ -461,9 +463,9 @@ class AdusterVpnService : VpnService() {
                 // Browsing leaves freed buffers resident; give them back while the phone idles.
                 Intent.ACTION_SCREEN_OFF -> chores.launch { NativeCore.nativeScreenOff() }
                 Intent.ACTION_TIMEZONE_CHANGED -> serially { if (engineReady) initEngine() }
-                // The wall clock was set: a timed pause keeps its boot-clock end. One that is over
-                // ends now (the end-of-pause alarm, on the wall clock, would come late); one that
-                // runs gets its shown end and its alarm moved.
+                // The wall clock was set: a timed pause keeps its boot-clock end, and so does its
+                // alarm (on the boot clock). One that is over ends now; one that runs gets its
+                // shown end moved with the clock.
                 Intent.ACTION_TIME_CHANGED -> if (running && pausedUntil != 0L && pausedUntil != Long.MAX_VALUE) serially { resume(auto = true) }
                 // The widget refreshes only when someone can actually see it. The trust-store
                 // broadcast is the main signal; a rare, cheap alias check here is the safety net.
@@ -560,8 +562,18 @@ class AdusterVpnService : VpnService() {
         HttpsConfig.browsers(this@AdusterVpnService).forEach { put(it.uid.toString(), it.name) }
     }.toString()
 
+    override fun onConfigurationChanged(newConfig: android.content.res.Configuration) {
+        super.onConfigurationChanged(newConfig)
+        val mode = newConfig.uiMode and android.content.res.Configuration.UI_MODE_NIGHT_MASK
+        if (mode != nightMode) {
+            nightMode = mode
+            chores.launch { StatsWidget.update(this@AdusterVpnService) }
+        }
+    }
+
     override fun onCreate() {
         super.onCreate()
+        nightMode = resources.configuration.uiMode and android.content.res.Configuration.UI_MODE_NIGHT_MASK
         Notifications.ensureChannels(this)
         NativeCore.connectivity = getSystemService(ConnectivityManager::class.java)
         val filter = IntentFilter().apply {
@@ -1198,7 +1210,7 @@ class AdusterVpnService : VpnService() {
             }
             return
         }
-        if (resumeIsLogged(running, pausedUntil)) Timeline.add(this, Timeline.RESUMED, if (auto) "the pause ran out" else "by you")
+        if (resumeIsLogged(running, pausedUntil)) Timeline.add(this, Timeline.RESUMED, if (auto) "the pause ran out" else "by you", code = if (auto) "auto" else "user")
         setPause(0, 0)
     }
 

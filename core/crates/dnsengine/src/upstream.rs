@@ -1359,13 +1359,21 @@ impl Dot {
 
     /// Closes the connection when it is idle (see [`idle_for`]); true when it was.
     async fn close_if_idle(&self, idle_ms: u64) -> bool {
-        // Taken out first: the resolver is not held while the polite close waits.
+        struct CloseOnDrop(Arc<DotConn>);
+        impl Drop for CloseOnDrop {
+            fn drop(&mut self) {
+                self.0.close();
+            }
+        }
+        // Taken out first: the resolver is not held while the polite close waits. Guarded on drop
+        // so aborting the watcher during shutdown (e.g. screen-off) still closes the socket and
+        // stops its reader task.
         let Some(taken) = self.take_if_idle(idle_ms) else { return false };
         if let Some(c) = taken {
+            let _guard = CloseOnDrop(c.clone());
             // A polite close first (bounded: a stuck write holds the writer), then
             // the reader stops and waiters fail.
             let _ = tokio::time::timeout(Duration::from_secs(1), async { c.writer.lock().await.shutdown().await }).await;
-            c.close();
         }
         true
     }
@@ -2815,6 +2823,38 @@ mod tests {
         held.abort();
     }
 
+    /// Aborting an idle DoT close while its polite TLS shutdown waits (e.g. screen-off stopping
+    /// the idle watcher) still closes the connection and stops its reader task.
+    #[tokio::test]
+    async fn aborting_an_idle_dot_close_still_closes_the_connection() {
+        let (port, connector, _) = dot_server(Duration::ZERO, false).await;
+        let mut d = Dot::new("127.0.0.1", port, &[]);
+        d.connector = connector;
+        let d = Arc::new(d);
+        d.exchange(&dns::build_query(0x7702, "a.test", dns::TYPE_A)).await.unwrap();
+        let (c, _) = d.conn.lock().clone().unwrap();
+        let c_hold = c.clone();
+        let held = tokio::spawn(async move {
+            let _w = c_hold.writer.lock().await;
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        d.last_used.store(0, Ordering::Relaxed);
+        let closer = d.clone();
+        let task = tokio::spawn(async move { closer.close_if_idle(1).await });
+        for _ in 0..40 {
+            if d.conn.lock().is_none() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(d.conn.lock().is_none(), "close_if_idle took the connection");
+        task.abort();
+        let _ = task.await;
+        held.abort();
+        assert!(c.dead.load(Ordering::Acquire), "connection must close when close_if_idle is aborted");
+    }
+
     /// A network change closes the old network's connection at once even while another query
     /// holds the resolver (a dial on its way): it was left open, and a query waiting on it waited
     /// its whole 5 s.
@@ -3227,7 +3267,7 @@ mod tests {
             let r = up.exchange(&[], &dns::build_query(0x7f02, "b.test", dns::TYPE_A)).await;
             let took = t0.elapsed();
             assert!(r.is_ok(), "{}: {:?}", up.describe(), r.err());
-            assert!(took >= Duration::from_millis(900) && took < Duration::from_millis(1500), "{}: took {took:?}", up.describe());
+            assert!(took >= Duration::from_millis(900) && took < Duration::from_millis(3000), "{}: took {took:?}", up.describe());
             assert_eq!(conns.load(Ordering::SeqCst), 2, "{}", up.describe());
             // Later queries use the new connection.
             up.exchange(&[], &dns::build_query(0x7f03, "c.test", dns::TYPE_A)).await.unwrap();

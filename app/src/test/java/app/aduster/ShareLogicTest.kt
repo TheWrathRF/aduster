@@ -57,9 +57,11 @@ class ShareLogicTest {
     @Test
     fun nothingToChangeSaysOnlyWhatIsTrue() {
         // Without page filtering nothing is decrypted anyway: only "allowed" is said.
-        assertEquals("Nothing to change: this site is allowed", nothingToChange(Settings(httpsFiltering = false), pagesAvailable = true))
-        assertEquals("Nothing to change: this site is allowed", nothingToChange(Settings(httpsFiltering = true), pagesAvailable = false))
-        assertEquals("Nothing to change: this site is allowed and never decrypted", nothingToChange(Settings(httpsFiltering = true), pagesAvailable = true))
+        assertEquals("Already allowed", nothingToChange(Settings(httpsFiltering = false), pagesAvailable = true))
+        assertEquals("Already allowed", nothingToChange(Settings(httpsFiltering = true), pagesAvailable = false))
+        assertEquals("Already allowed and never decrypted", nothingToChange(Settings(httpsFiltering = true), pagesAvailable = true))
+        assertEquals("Pause page filtering for 15 min", ShareAction.PAUSE.label)
+        assertEquals("Allow this site everywhere", ShareAction.ALLOW.label)
     }
 
     @Test

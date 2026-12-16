@@ -135,6 +135,28 @@ object UserRules {
     }
 
     /**
+     * Like [siteHost], also converting an internationalized name (`münchen.de`) to its ASCII DNS
+     * form (`xn--mnchen-3ya.de`).
+     */
+    fun siteHostOrIdn(input: String): String? {
+        siteHost(input)?.let { return it }
+        val t = input.trim()
+        val name = authorityOf(t.substringAfter("://", t)).substringAfterLast('@').substringBefore(':')
+        val ascii = idnToAscii(name) ?: return null
+        return siteHost(ascii)
+    }
+
+    /**
+     * [name]'s ASCII form, or null. Java's converter follows IDNA2003, which maps ß to "ss", ς to
+     * σ and drops the zero-width joiners, where browsers (UTS-46) keep them: "faß.de" would become
+     * the other site fass.de. A name holding one of those is refused, never turned into another host.
+     */
+    fun idnToAscii(name: String): String? {
+        if (name.any { it == '\u00DF' || it == '\u03C2' || it == '\u200C' || it == '\u200D' }) return null
+        return runCatching { java.net.IDN.toASCII(name) }.getOrNull()
+    }
+
+    /**
      * [text] with [rule] added once at the end, and its opposite (`@@` added or taken away)
      * removed. Every other line stays as the user wrote it, blank lines and comments included.
      */

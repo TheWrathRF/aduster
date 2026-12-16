@@ -65,6 +65,10 @@ internal suspend fun restoreAfterBoot(
     }
 }
 
+/** Whether a boot stop should be added: skips duplicates when the last entry is already the same failure stop. */
+internal fun shouldRecordBootStop(last: Timeline.Entry?, code: String = "failure"): Boolean =
+    last == null || last.event != Timeline.STOPPED || last.code != code
+
 /**
  * Restores protection after a reboot or an app update when it was on. With Always-on VPN the
  * system starts the service as well; both paths end in the same start, which does nothing the
@@ -96,7 +100,9 @@ class BootReceiver : BroadcastReceiver() {
                 // the process ended while protecting).
                 record = { refused ->
                     Timeline.noteUnrecordedStop(context)
-                    Timeline.add(context, Timeline.STOPPED, if (refused) "Android did not let it start $from" else "the VPN permission is missing", code = "failure")
+                    if (shouldRecordBootStop(Timeline.read(context).lastOrNull(), "failure")) {
+                        Timeline.add(context, Timeline.STOPPED, if (refused) "Android did not let it start $from" else "the VPN permission is missing", code = "failure")
+                    }
                 },
             )
         }

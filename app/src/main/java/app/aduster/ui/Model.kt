@@ -47,9 +47,6 @@ data class Stats(
     /** Today's requests blocked inside browser pages: the day's blocks that were not DNS blocks. */
     val blockedInBrowsers: Long get() = (blocked - dnsBlocked).coerceAtLeast(0)
 
-    /** Share of DNS lookups blocked: one unit (the totals mix connections and page requests). */
-    val dnsRatio: Double get() = if (dnsQueries == 0L) 0.0 else dnsBlocked.toDouble() / dnsQueries
-
     companion object {
         val EMPTY = Stats(false, 0, 0, 0, emptyList(), emptyList(), emptyList(), 0, 0, 0)
 
@@ -241,6 +238,27 @@ fun parseDomainCheck(json: String): DomainCheck? =
             o["running"]?.jsonPrimitive?.content != "false",
         )
     }.getOrNull()
+
+/**
+ * Page filtering as Settings, Filters and its own screen show it: what it does now, not only how
+ * it is set. [caInstalled]: null while not yet checked (not a problem); [stats]: null until the
+ * protection process answers; [paused]: protection is paused.
+ */
+fun pageFilteringStatus(available: Boolean, httpsOn: Boolean, caInstalled: Boolean?, stats: Stats?, paused: Boolean): String {
+    if (!available) return "Unavailable"
+    if (!httpsOn) return "Off"
+    if (caInstalled == false) return "Certificate required"
+    val live = stats?.takeIf { it.running } ?: return "On"
+    // What is broken is said first, also while paused: a pause would hide it until it ends.
+    val fine = if (paused) "Paused" else "On"
+    if (live.httpsActive) return fine
+    return when (live.httpsState) {
+        "ca_missing", "ca_untrusted", "ca_key_unreadable", "ca_mismatch" -> "Certificate required"
+        "on", "off" -> fine
+        "no_browser" -> "No browser"
+        else -> "Unavailable"
+    }
+}
 
 /** One reason a site is handled the way it is in browsers, as the screen says it. */
 data class SiteReason(val kind: String, val remainingS: Long?, val detail: String?)

@@ -100,4 +100,15 @@ class UserRulesTest {
         assertEquals("||c.example^\n||a.example^", UserRules.withSite("@@||a.example^\n||c.example^", "a.example", false))
         assertEquals("||c.example^", UserRules.withSite("@@||a.example^\n||c.example^", "a.example", null))
     }
+
+    /** Names whose IDNA2003 form diverges from browser UTS-46 are rejected instead of saved as another host. */
+    @Test
+    fun divergentIdnFormsAreRejected() {
+        assertNull(app.aduster.https.HttpsConfig.exclusionHost("faß.de"))
+        assertNull(UserRules.siteHostOrIdn("faß.de"))
+        assertNull(app.aduster.https.HttpsConfig.exclusionHost("ab\u200Dc.example"))
+        assertEquals("xn--mnchen-3ya.de", UserRules.siteHostOrIdn("münchen.de"))
+        assertEquals("xn--mnchen-3ya.de", app.aduster.https.HttpsConfig.exclusionHost("münchen.de"))
+        assertEquals(listOf("xn--mnchen-3ya.de"), app.aduster.https.HttpsConfig.userHosts("münchen.de"))
+    }
 }

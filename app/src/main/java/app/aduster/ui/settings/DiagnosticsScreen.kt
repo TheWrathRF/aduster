@@ -2,39 +2,53 @@ package app.aduster.ui.settings
 
 import android.widget.Toast
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.repeatOnLifecycle
+import app.aduster.core.Upstreams
 import app.aduster.https.HttpsConfig
 import app.aduster.ui.BackBar
 import app.aduster.ui.MainViewModel
+import app.aduster.ui.Stats
 import app.aduster.ui.clock
+import app.aduster.ui.common.AdSheet
+import app.aduster.ui.common.Chevron
 import app.aduster.ui.common.Group
-import app.aduster.ui.common.Gutter
+import app.aduster.ui.common.InfoBanner
 import app.aduster.ui.common.ListRow
+import app.aduster.ui.common.ScreenNote
 import app.aduster.ui.common.SectionHeading
+import app.aduster.ui.common.ValueRow
 import app.aduster.ui.common.ValueText
-import app.aduster.ui.fmt
 import app.aduster.ui.endTime
+import app.aduster.ui.filters.filterAgainText
+import app.aduster.ui.fmt
+import app.aduster.ui.home.httpsProblem
 import app.aduster.ui.micros
+import app.aduster.ui.theme.AdIcons
 import app.aduster.ui.theme.LocalPalette
-import app.aduster.ui.theme.Type
 import app.aduster.vpn.ProcessExits
+import app.aduster.vpn.Reports
 import app.aduster.vpn.Timeline
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -44,43 +58,42 @@ import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.longOrNull
+import java.time.Instant
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
+import java.util.Locale
 
-/** The two state rows, as words that are true (see `UiLogicTest.diagnosticsStatesSayWhatIsTrue`). */
+/** Display strings for Diagnostics' protection, page filtering, uptime, and counter rows. */
 internal object DiagnosticsStates {
-    /** Protection: unknown until the core answers, stopped, paused or running. */
-    fun protection(stats: app.aduster.ui.Stats?, paused: Boolean): String = when {
+    fun protection(stats: Stats?, paused: Boolean): String = when {
         stats == null -> "…"
         !stats.running -> "Stopped"
         paused -> "Paused"
         else -> "Running"
     }
 
-    /**
-     * The Today section's rows, label and count: today's numbers as Home counts them (the page
-     * engine's own count runs since it started, and so does the DNS bypass count, which Protection
-     * shows beside "Running for").
-     */
-    fun today(stats: app.aduster.ui.Stats?, pages: Boolean): List<Pair<String, Long>> = buildList {
+    fun today(stats: Stats?, pages: Boolean): List<Pair<String, Long>> = buildList {
         add("DNS lookups" to (stats?.dnsQueries ?: 0))
         add("DNS lookups blocked" to (stats?.dnsBlocked ?: 0))
         if (pages) add("Blocked in browsers" to (stats?.blockedInBrowsers ?: 0))
     }
 
-    /** Page filtering: running, or why it does not run while switched on (Home's words), or off. */
-    fun pages(available: Boolean, pagesRunning: Boolean, httpsOn: Boolean, stats: app.aduster.ui.Stats?): String = when {
+    fun pages(available: Boolean, pagesRunning: Boolean, httpsOn: Boolean, stats: Stats?): String = when {
         !available -> "Not in this build"
         pagesRunning -> "Running"
-        httpsOn && stats != null && stats.running -> app.aduster.ui.home.httpsProblem(stats.httpsState)
+        httpsOn && stats != null && stats.running -> httpsProblem(stats.httpsState)
         else -> "Off"
     }
+
+    fun uptimeText(loaded: Boolean, running: Boolean, seconds: Long): String = when {
+        !loaded -> "…"
+        !running -> "–"
+        else -> uptime(seconds)
+    }
+
+    fun countText(loaded: Boolean, value: Long): String = if (!loaded) "…" else fmt(value)
 }
 
-/**
- * What a person needs to tell whether protection works and to report a problem: its state and
- * the system settings that undo it, the resolver and its latency, today's counts, how the
- * processes ended lately, what browsers are not filtered right now, and Export report. The
- * engine's own counters stay in the report.
- */
 @Composable
 fun DiagnosticsScreen(vm: MainViewModel, onBack: () -> Unit) {
     val p = LocalPalette.current
@@ -91,242 +104,298 @@ fun DiagnosticsScreen(vm: MainViewModel, onBack: () -> Unit) {
     var d by remember { mutableStateOf<JsonObject?>(null) }
     var exits by remember { mutableStateOf<List<ProcessExits.Exit>>(emptyList()) }
     var timeline by remember { mutableStateOf<List<Timeline.Entry>>(emptyList()) }
+    var showActivity by rememberSaveable { mutableStateOf(false) }
+    var showStops by rememberSaveable { mutableStateOf(false) }
+    var deleteSheet by rememberSaveable { mutableStateOf(false) }
 
-    // Only while the screen is actually shown (not while the app sits in the background).
-    val lifecycle = androidx.lifecycle.compose.LocalLifecycleOwner.current.lifecycle
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
     LaunchedEffect(lifecycle) {
-        lifecycle.repeatOnLifecycle(androidx.lifecycle.Lifecycle.State.RESUMED) {
+        lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
             exits = withContext(Dispatchers.IO) { vm.processExits() }
             var n = 0
             while (true) {
                 d = withContext(Dispatchers.IO) { vm.diagnostics() }
-                // The timeline changes only with the protection state: read every 10 s, not
-                // with every 2 s poll.
                 if (n++ % 5 == 0) timeline = withContext(Dispatchers.IO) { vm.timeline() }
                 delay(2000)
             }
         }
     }
-    val running = stats?.running ?: false
-
+    val loaded = d != null
     fun n(k: String) = d?.get(k)?.jsonPrimitive?.longOrNull ?: 0L
     fun list(k: String) = (d?.get(k) as? JsonArray)?.joinToString(", ") { it.jsonPrimitive.content }.orEmpty()
     val px = d?.get("proxy") as? JsonObject
     val pagesRunning = px?.get("running")?.jsonPrimitive?.content == "true"
 
-    // A lazy list: the screen polls every 2 s, and only the sections on screen are
-    // composed again.
+    val protState = DiagnosticsStates.protection(stats, s.isPaused())
+    val bannerTitle = when (protState) {
+        "Running" -> "Protection running"
+        "Paused" -> "Protection paused"
+        "Stopped" -> "Protection off"
+        else -> "Checking status…"
+    }
+    val net = d?.get("network")?.jsonPrimitive?.content?.takeIf { it.isNotEmpty() }
+    val uptimeStr = DiagnosticsStates.uptimeText(loaded && stats != null, stats?.running == true, n("uptime_s"))
+    val bannerDetail = diagnosticsBannerDetail(stats?.running == true, uptimeStr, net)
+
     LazyColumn(Modifier.fillMaxSize()) {
-        item(key = "protection") { Column {
-            BackBar("Diagnostics", onBack)
+        item(key = "header") {
+            Column {
+                BackBar("Diagnostics", onBack)
+                Spacer(Modifier.height(10.dp))
+                InfoBanner(
+                    icon = AdIcons.Pulse,
+                    title = bannerTitle,
+                    detail = bannerDetail,
+                    iconTint = if (protState == "Running") p.accent else if (protState == "Paused") p.warn else p.muted,
+                )
+            }
+        }
 
-            SectionHeading("Protection", flat = true)
-            Group(flat = true) {
-                row { ListRow("State") { ValueText(DiagnosticsStates.protection(stats, s.isPaused())) } }
-                row { ListRow("Running for") { ValueText(uptime(n("uptime_s"))) } }
-                row { ListRow("DNS bypass attempts blocked") { ValueText(fmt(n("rst_sent"))) } }
-                d?.get("network")?.jsonPrimitive?.content?.takeIf { it.isNotEmpty() }?.let { net ->
-                    val domains = list("search_domains")
-                    row { ListRow("Network", if (domains.isNotEmpty()) "Names under $domains count as local" else null) { ValueText(net) } }
-                }
-                // Both settings take DNS away from Aduster when on, so "On" is a warning.
-                row {
-                    ListRow("Private DNS (strict)") {
-                        val strict = d?.get("private_dns_strict")?.jsonPrimitive?.content == "true"
-                        ValueText(if (strict) "On" else "Off", if (strict) p.warn else p.muted)
+        item(key = "connection") {
+            Column {
+                SectionHeading("Connection")
+                val strict = d?.get("private_dns_strict")?.jsonPrimitive?.content == "true"
+                val lockdown = d?.get("lockdown")?.jsonPrimitive?.content == "true"
+                val servers = list("system_servers")
+                Group {
+                    row { ValueRow("DNS server", if (!loaded) "…" else upstreamLabel(d?.get("upstream")?.jsonPrimitive?.content)) }
+                    if (net != null) {
+                        val domains = list("search_domains")
+                        if (domains.isNotEmpty()) {
+                            row { ListRow("Network", domains) { ValueText(net) } }
+                        } else {
+                            row { ValueRow("Network", net) }
+                        }
                     }
-                }
-                row {
-                    ListRow("Block connections without VPN") {
-                        val lockdown = d?.get("lockdown")?.jsonPrimitive?.content == "true"
-                        ValueText(if (lockdown) "On" else "Off", if (lockdown) p.warn else p.muted)
+                    if (servers.isNotEmpty()) {
+                        row { ListRow("Network DNS", detail = servers) }
+                    }
+                    row { ValueRow("Median response", if (stats == null) "…" else micros(stats?.upstreamP50 ?: 0)) }
+                    row { ValueRow("DNS errors", DiagnosticsStates.countText(loaded, n("upstream_errors"))) }
+                    if (loaded && strict) {
+                        row { ValueRow("Private DNS (strict)", "On", valueColor = p.warn) }
+                    }
+                    if (loaded && lockdown) {
+                        row { ValueRow("VPN lockdown", "On", valueColor = p.warn) }
                     }
                 }
             }
-        } }
+        }
 
-        item(key = "resolver") { Column {
-            SectionHeading("DNS server", flat = true)
-            Group(flat = true) {
-                row { ListRow("In use") { ValueText(if (d == null) "…" else upstreamLabel(d?.get("upstream")?.jsonPrimitive?.content)) } }
-                row { ListRow("Network DNS servers") { ValueText(list("system_servers").ifEmpty { "None" }) } }
-                // Medians, and the slowest 1 % of the DNS server's answers.
-                row { ListRow("Local answer time") { ValueText(micros(stats?.localP50 ?: 0)) } }
-                row { ListRow("DNS server answer time") { ValueText(micros(stats?.upstreamP50 ?: 0)) } }
-                row { ListRow("Slowest DNS server answers") { ValueText(micros(stats?.upstreamP99 ?: 0)) } }
-                row { ListRow("DNS server errors") { ValueText(fmt(n("upstream_errors"))) } }
-            }
-        } }
-
-        item(key = "today") { Column {
-            SectionHeading("Today", flat = true)
-            Group(flat = true) {
-                for ((label, count) in DiagnosticsStates.today(stats, HttpsConfig.available)) row { ListRow(label) { ValueText(fmt(count)) } }
-            }
-        } }
-
-        item(key = "pages") { Column {
-            SectionHeading("Page filtering", flat = true)
-            Group(flat = true) {
-                row {
-                    ListRow("State") {
-                        // Until the first diagnostics arrive nothing is known: no warning flashes.
-                        val state = if (d == null) "…" else DiagnosticsStates.pages(HttpsConfig.available, pagesRunning, s.httpsFiltering, stats)
-                        ValueText(state, if (state in listOf("…", "Running", "Off", "Not in this build")) p.muted else p.warn)
+        item(key = "today") {
+            Column {
+                SectionHeading("Today")
+                val pageState = if (d == null) "…" else DiagnosticsStates.pages(HttpsConfig.available, pagesRunning, s.httpsFiltering, stats)
+                Group {
+                    for ((label, count) in DiagnosticsStates.today(stats, HttpsConfig.available)) {
+                        row { ValueRow(label, fmt(count)) }
                     }
-                }
-                px?.get("error")?.jsonPrimitive?.content?.takeIf { it.isNotEmpty() && HttpsConfig.available }?.let {
-                    row { ListRow("Last error", it) }
-                }
-            }
-        } }
-
-        // Which sites browsers reach undecrypted right now, why and until when; a bot-check
-        // bypass can be ended here ("Filter again").
-        val notNow = (px?.get("not_filtered_now") as? JsonArray).orEmpty()
-        if (pagesRunning) item(key = "notnow") { Column {
-            SectionHeading("Not filtered right now", flat = true)
-            if (notNow.isEmpty()) None("None")
-            Group(flat = true) {
-                notNow.forEach { e ->
-                    val o = e as? JsonObject ?: return@forEach
-                    val host = o["host"]?.jsonPrimitive?.content.orEmpty()
-                    val left = o["remaining_s"]?.jsonPrimitive?.longOrNull ?: 0L
-                    val until = endTime(System.currentTimeMillis() + left * 1000)
-                    val why = when (o["reason"]?.jsonPrimitive?.content) {
-                        "bot_check" -> "Bot check, until $until"
-                        "media" -> "Video or audio, until $until"
-                        "opened_anyway" -> "Opened anyway, until $until"
-                        "paused_by_you" -> "Paused by you, until $until"
-                        else -> "Until $until"
-                    }
-                    // Both can be ended here: a bot-check bypass and the user's own pause.
-                    val bot = o["reason"]?.jsonPrimitive?.content in setOf("bot_check", "paused_by_you")
                     row {
-                        ListRow(host, why, onClick = if (bot) ({
-                            scope.launch {
-                                val ok = vm.unbypass(host)
-                                Toast.makeText(ctx, if (ok) "$host is filtered again" else "$host was not bypassed any more", Toast.LENGTH_SHORT).show()
-                                d = withContext(Dispatchers.IO) { vm.diagnostics() }
-                            }
-                        }) else null) { if (bot) ValueText("Filter again", p.accent) }
+                        ValueRow(
+                            "Page filtering",
+                            pageState,
+                            valueColor = if (pageState in listOf("…", "Running", "Off", "Not in this build")) p.muted else p.warn,
+                        )
+                    }
+                    px?.get("error")?.jsonPrimitive?.content?.takeIf { it.isNotEmpty() && HttpsConfig.available }?.let {
+                        row { ListRow("Last error", it) }
                     }
                 }
             }
-        } }
+        }
 
-        // A page fix that went wrong on a site three times in a week is turned off there for a
-        // week, by itself; listed so it is never silent.
+        val notNow = (px?.get("not_filtered_now") as? JsonArray).orEmpty()
+        if (pagesRunning && notNow.isNotEmpty()) item(key = "notnow") {
+            Column {
+                SectionHeading("Not filtered now")
+                Group {
+                    notNow.forEach { e ->
+                        val o = e as? JsonObject ?: return@forEach
+                        val host = o["host"]?.jsonPrimitive?.content.orEmpty()
+                        val left = o["remaining_s"]?.jsonPrimitive?.longOrNull ?: 0L
+                        val until = endTime(System.currentTimeMillis() + left * 1000)
+                        val why = when (o["reason"]?.jsonPrimitive?.content) {
+                            "bot_check" -> "Bot check until $until"
+                            "media" -> "Media stream until $until"
+                            "opened_anyway" -> "Opened anyway until $until"
+                            "paused_by_you" -> "Paused until $until"
+                            else -> "Until $until"
+                        }
+                        val bot = o["reason"]?.jsonPrimitive?.content in setOf("bot_check", "paused_by_you")
+                        row {
+                            ListRow(host, why, onClick = if (bot) ({
+                                scope.launch {
+                                    val ok = vm.unbypass(host)
+                                    Toast.makeText(ctx, filterAgainText(ok), Toast.LENGTH_SHORT).show()
+                                    d = withContext(Dispatchers.IO) { vm.diagnostics() }
+                                }
+                            }) else null) { if (bot) ValueText("Filter again", p.accent) }
+                        }
+                    }
+                }
+            }
+        }
+
         val retreats = (px?.get("retreats") as? JsonArray).orEmpty()
-        if (retreats.isNotEmpty()) item(key = "retreats") { Column {
-            SectionHeading("Turned off on these sites", flat = true)
-            Group(flat = true) {
-                retreats.forEach { e ->
-                    val o = e as? JsonObject ?: return@forEach
-                    val left = o["remaining_s"]?.jsonPrimitive?.longOrNull ?: 0L
-                    val what = when (val m = o["mechanism"]?.jsonPrimitive?.content.orEmpty()) {
-                        "slots" -> "Hiding empty ad boxes"
-                        "learned" -> "Learned rules"
-                        "press" -> "Rejecting cookie windows"
-                        "unlock" -> "Restoring scrolling"
-                        "inline" -> "Forced hiding"
-                        else -> m
+        if (retreats.isNotEmpty()) item(key = "retreats") {
+            Column {
+                SectionHeading(RETREATS_HEADING)
+                Group {
+                    retreats.forEach { e ->
+                        val o = e as? JsonObject ?: return@forEach
+                        val left = o["remaining_s"]?.jsonPrimitive?.longOrNull ?: 0L
+                        val what = retreatName(o["mechanism"]?.jsonPrimitive?.content.orEmpty())
+                        row { ListRow(o["host"]?.jsonPrimitive?.content.orEmpty(), "$what until ${endTime(System.currentTimeMillis() + left * 1000)}") }
                     }
-                    row { ListRow(o["host"]?.jsonPrimitive?.content.orEmpty(), "$what, until ${endTime(System.currentTimeMillis() + left * 1000)}") }
                 }
             }
-        } }
+        }
 
-        item(key = "timeline") { Column {
-            // When protection was on, off or paused, and why (a pause shows as one stretch).
-            SectionHeading("Protection timeline", flat = true)
-            val lines = timelineLines(timeline).take(12)
-            if (lines.isEmpty()) None("Nothing recorded yet")
-            Group(flat = true) {
-                lines.forEach { (title, detail, warn) ->
-                    row { ListRow(title, detail, titleColor = if (warn) p.warn else p.text) }
+        item(key = "history") {
+            Column {
+                val lines = timelineLines(timeline).take(12)
+                val exitItems = exitLines(exits)
+                SectionHeading("History")
+                Group {
+                    row {
+                        ListRow("Activity", onClick = { showActivity = !showActivity }) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                ValueText(if (lines.isEmpty()) "None" else fmt(lines.size))
+                                Spacer(Modifier.width(4.dp))
+                                Chevron(turned = showActivity)
+                            }
+                        }
+                    }
+                    if (showActivity) {
+                        if (lines.isEmpty()) {
+                            row { ListRow("No events yet", titleColor = p.muted) }
+                        } else {
+                            lines.forEach { (title, detail, warn) ->
+                                row { ListRow(title, detail, titleColor = if (warn) p.warn else p.text) }
+                            }
+                        }
+                    }
+                    row {
+                        ListRow("Recent stops", onClick = { showStops = !showStops }) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                ValueText(if (exitItems.isEmpty()) "None" else fmt(exitItems.size))
+                                Spacer(Modifier.width(4.dp))
+                                Chevron(turned = showStops)
+                            }
+                        }
+                    }
+                    if (showStops) {
+                        if (exitItems.isEmpty()) {
+                            row { ListRow("No stops recorded", titleColor = p.muted) }
+                        } else {
+                            exitItems.forEach { (title, detail, notable) ->
+                                row { ListRow(title, detail, titleColor = if (notable) p.warn else p.text) }
+                            }
+                        }
+                    }
                 }
             }
-        } }
+        }
 
-        item(key = "exits") { Column {
-            // How Aduster's processes ended lately, as Android recorded it: crashes, ANRs and kills.
-            SectionHeading("How it last stopped", flat = true)
-            if (exits.isEmpty()) None("Nothing recorded")
-            Group(flat = true) {
-                exitLines(exits).forEach { (title, detail, notable) ->
-                    row { ListRow(title, detail, titleColor = if (notable) p.warn else p.text) }
+        item(key = "report") {
+            Column {
+                SectionHeading("Report")
+                // One note for both: what a report holds and where it goes.
+                ScreenNote("Reports include visited domains and are saved to Downloads", Modifier.padding(top = 0.dp))
+                Group {
+                    row {
+                        ListRow(
+                            "Export report",
+                            onClick = {
+                                scope.launch {
+                                    val name = withContext(Dispatchers.IO) { vm.saveReport() }
+                                    Toast.makeText(ctx, if (name != null) "Saved Downloads/$name" else "Could not save report", Toast.LENGTH_SHORT).show()
+                                }
+                            },
+                        )
+                    }
+                    row {
+                        ListRow(
+                            "Share report",
+                            onClick = {
+                                scope.launch {
+                                    val share = withContext(Dispatchers.IO) { vm.saveReport()?.let { Reports.shareIntent(ctx, it) } }
+                                    if (share == null) {
+                                        Toast.makeText(ctx, "Could not save report", Toast.LENGTH_SHORT).show()
+                                    } else {
+                                        runCatching { ctx.startActivity(share) }
+                                            .onFailure { Toast.makeText(ctx, "No app to share with. The report is in Downloads.", Toast.LENGTH_LONG).show() }
+                                    }
+                                }
+                            },
+                        )
+                    }
+                    row { ListRow("Delete saved reports", onClick = { deleteSheet = true }, titleColor = p.blocked) }
                 }
+                Spacer(Modifier.height(32.dp))
             }
-        } }
+        }
+    }
 
-        item(key = "report") { Column {
-            SectionHeading("Report", flat = true)
-            Group(flat = true) {
-                row {
-                    ListRow(
-                        "Export report",
-                        "Saved to Downloads; the newest ${app.aduster.vpn.Reports.KEEP} are kept",
-                        onClick = {
-                            scope.launch {
-                                val name = withContext(Dispatchers.IO) { vm.saveReport() }
-                                // Null: the core could not be reached or the file could not be written.
-                                Toast.makeText(ctx, if (name != null) "Saved Downloads/$name" else "Could not save the report", Toast.LENGTH_SHORT).show()
-                            }
-                        },
-                        titleColor = p.accent,
-                    )
+    if (deleteSheet) {
+        AdSheet(
+            "Delete saved reports?",
+            onDismiss = { deleteSheet = false },
+            text = "Removes reports saved by this install from Downloads.",
+            confirm = "Delete reports",
+            destructive = true,
+            dismiss = "Cancel",
+            onConfirm = {
+                deleteSheet = false
+                scope.launch {
+                    val r = vm.deleteReports()
+                    Toast.makeText(ctx, Reports.deletedText(r), Toast.LENGTH_LONG).show()
                 }
-                // The same report, handed to an app of the person's choice (mail, chat, Drive).
-                row {
-                    ListRow(
-                        "Share report",
-                        "Saved to Downloads too; it names some of the sites you visited",
-                        onClick = {
-                            scope.launch {
-                                val share = withContext(Dispatchers.IO) { vm.saveReport()?.let { app.aduster.vpn.Reports.shareIntent(ctx, it) } }
-                                if (share != null) runCatching { ctx.startActivity(share) }
-                                else Toast.makeText(ctx, "Could not save the report", Toast.LENGTH_SHORT).show()
-                            }
-                        },
-                        titleColor = p.accent,
-                    )
-                }
-                row {
-                    ListRow(
-                        "Delete saved reports",
-                        onClick = {
-                            scope.launch {
-                                val n = vm.deleteReports()
-                                Toast.makeText(ctx, app.aduster.vpn.Reports.deletedText(n), Toast.LENGTH_LONG).show()
-                            }
-                        },
-                    )
-                }
-            }
-            Spacer(Modifier.height(32.dp))
-        } }
+            },
+        )
     }
 }
 
-/** An empty section, said in a line where its rows would be. */
-@Composable
-private fun None(text: String) {
-    Text(text, style = Type.small, color = LocalPalette.current.muted, modifier = Modifier.padding(horizontal = Gutter, vertical = 4.dp))
-}
-
-/** Plain label for the engine's diagnostic upstream value ("system", "doh host", "dot host"). */
 internal fun upstreamLabel(raw: String?): String = when {
-    raw.isNullOrBlank() || raw == "system" -> app.aduster.core.Upstreams.SYSTEM.label
+    raw.isNullOrBlank() || raw == "system" -> Upstreams.SYSTEM.label
     raw.startsWith("doh ") -> "DoH, ${raw.removePrefix("doh ")}"
     raw.startsWith("dot ") -> "DoT, ${raw.removePrefix("dot ")}"
     else -> raw
 }
 
+/** Diagnostics' banner line: how long protection has run, on which network ("6 min on Wi-Fi"). */
+internal fun diagnosticsBannerDetail(running: Boolean, uptime: String, net: String?): String? {
+    val time = uptime.takeIf { running && it != "…" && it != "–" }
+    return when {
+        time != null && net != null -> "$time on $net"
+        time != null -> time
+        else -> net
+    }
+}
+
+internal const val RETREATS_HEADING = "Temporarily disabled filters"
+
+/** A page mechanism that stepped back on a site, in the user's words. */
+internal fun retreatName(m: String): String = when (m) {
+    "slots" -> "Empty ad boxes"
+    "learned" -> "Learned rules"
+    "press" -> "Cookie banners"
+    "unlock" -> "Scroll lock"
+    "inline" -> "Element hiding"
+    else -> m
+}
+
 /**
- * Timeline entries as rows, newest first: (title, detail, worth a look). A pause and the resume
- * that ended it are one row ("Paused 13:02 – 13:10").
+ * How a resume reads after its pause: by its code when it has one ("off", "auto", "user"), else
+ * by the words older versions wrote ("turned off", "the pause ran out", "by you").
  */
+private fun resumeWords(e: Timeline.Entry): String = when {
+    e.code == "off" || (e.code == null && e.reason == "turned off") -> "turned off"
+    e.code == "auto" || (e.code == null && e.reason == "the pause ran out") -> "resumed automatically"
+    e.code == "user" || (e.code == null && e.reason == "by you") -> "resumed manually"
+    else -> e.reason?.takeIf(String::isNotBlank)?.let { "resumed, $it" } ?: "resumed"
+}
+
 internal fun timelineLines(entries: List<Timeline.Entry>): List<Triple<String, String, Boolean>> {
     fun detail(time: Long, vararg parts: String?): String =
         (listOf(dateTime(time)) + parts.mapNotNull { it?.takeIf(String::isNotBlank) }).joinToString(", ")
@@ -338,19 +407,14 @@ internal fun timelineLines(entries: List<Timeline.Entry>): List<Triple<String, S
         val next = entries.getOrNull(i + 1)
         when {
             e.event == Timeline.PAUSED && next?.event == Timeline.RESUMED -> {
-                val resumed = next.reason?.takeIf(String::isNotBlank)?.let { "resumed $it" } ?: "resumed"
-                out += Triple("Paused ${clock(e.time)} – ${clock(next.time)}", detail(e.time, e.reason, resumed), false)
+                out += Triple("Paused ${clock(e.time)} – ${clock(next.time)}", detail(e.time, e.reason, resumeWords(next)), false)
                 i++
             }
-            // A pause ended by turning off (older entries have no resume before the stop); any
-            // other stop does not end it: it goes on after the next start.
             e.event == Timeline.PAUSED && next?.event == Timeline.STOPPED -> {
                 val off = next.code == "user_off" || (next.code == null && next.reason == "turned off in the app")
                 out += Triple("Paused ${clock(e.time)} – ${clock(next.time)}", detail(e.time, e.reason, if (off) "turned off" else "then protection stopped"), false)
             }
             e.event == Timeline.PAUSED -> out += Triple("Paused since ${clock(e.time)}", detail(e.time, e.reason), true)
-            // Turning it off, or an app update (Android ends the old process), is not a problem.
-            // Decided by the entry's code; entries written before codes existed by their text.
             e.event == Timeline.STOPPED -> out += Triple(
                 "Stopped", detail(e.time, e.reason),
                 when (e.code) {
@@ -360,6 +424,9 @@ internal fun timelineLines(entries: List<Timeline.Entry>): List<Triple<String, S
                 },
             )
             e.event == Timeline.STARTED -> out += Triple("Started", detail(e.time, e.reason), false)
+            // A resume whose pause fell out of the kept 50 entries: turning off is no resume.
+            e.event == Timeline.RESUMED && resumeWords(e) == "turned off" -> out += Triple("Turned off", detail(e.time), false)
+            e.event == Timeline.RESUMED -> out += Triple("Resumed", detail(e.time, resumeWords(e).removePrefix("resumed").removePrefix(", ").trim().ifEmpty { null }), false)
             else -> out += Triple(e.event.replaceFirstChar { it.uppercase() }, detail(e.time, e.reason), false)
         }
         i++
@@ -367,11 +434,6 @@ internal fun timelineLines(entries: List<Timeline.Entry>): List<Triple<String, S
     return out.asReversed()
 }
 
-/**
- * Process ends as rows, (title, detail, worth a look): one row per process and cause, newest
- * first, with how often and when last ("App: updated", "6 times, last 29 Oct 14:02"). The
- * system's own wording and the process state stay in the report.
- */
 internal fun exitLines(exits: List<ProcessExits.Exit>): List<Triple<String, String, Boolean>> =
     exits.sortedByDescending { it.time }.groupBy { it.process.endsWith(":core") to it.reason }.map { (key, group) ->
         val last = group.first()
@@ -380,9 +442,8 @@ internal fun exitLines(exits: List<ProcessExits.Exit>): List<Triple<String, Stri
         Triple(title, detail, group.any { it.notable })
     }
 
-/** [ProcessExits]' reason in a few plain words. */
 private fun exitWords(reason: String) = when (reason) {
-    "exited" -> "Ended itself"
+    "exited" -> "Exited"
     "signaled" -> "Ended by the system"
     "low memory" -> "Closed to free memory"
     "crash" -> "Crashed"
@@ -390,22 +451,21 @@ private fun exitWords(reason: String) = when (reason) {
     "ANR" -> "Stopped responding"
     "initialization failure" -> "Failed to start"
     "permission change" -> "A permission changed"
-    "excessive resource use" -> "Closed for using too much"
-    "user request", "user stopped" -> "Stopped by you"
-    "dependency died" -> "A process it needs ended"
+    "excessive resource use" -> "Closed for high resource use"
+    "user request", "user stopped" -> "Stopped manually"
+    "dependency died" -> "A required process stopped"
     "freezer" -> "Closed while frozen"
-    "package state change" -> "App turned off or changed"
+    "package state change" -> "App disabled or updated"
     "app updated" -> "Updated"
     else -> "Other"
 }
 
-private val dateTimeFormat = java.time.format.DateTimeFormatter.ofPattern("d MMM HH:mm", java.util.Locale.US)
+private val dateTimeFormat = DateTimeFormatter.ofPattern("d MMM HH:mm", Locale.US)
 
-/** In the time zone of now, not of the moment the screen was first opened. */
-private fun dateTime(ms: Long): String = dateTimeFormat.format(java.time.Instant.ofEpochMilli(ms).atZone(java.time.ZoneId.systemDefault()))
+private fun dateTime(ms: Long): String = dateTimeFormat.format(Instant.ofEpochMilli(ms).atZone(ZoneId.systemDefault()))
 
 private fun uptime(s: Long): String = when {
-    s < 60 -> "${s}s"
+    s < 60 -> "$s s"
     s < 3600 -> "${s / 60} min"
     s < 86_400 -> "${s / 3600} h ${(s % 3600) / 60} min"
     else -> "${s / 86_400} d ${(s % 86_400) / 3600} h"

@@ -1011,8 +1011,15 @@ mod tests {
                     tx.send(query_packet(i as u16 + 1, &format!("n{i}.test"), 53)).unwrap();
                 }
                 wait_for(&out, n).await;
-                // The refreshes that were started have reached the resolver by now.
-                tokio::time::sleep(Duration::from_millis(400)).await;
+                // Wait until the allowed refreshes have reached the resolver, then give any
+                // stray ones a moment to show up.
+                for _ in 0..40 {
+                    if hits.load(Ordering::SeqCst) >= MAX_INFLIGHT {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                tokio::time::sleep(Duration::from_millis(150)).await;
             })
             .await;
         for p in out.0.borrow().iter() {
@@ -1020,7 +1027,7 @@ mod tests {
             assert_eq!(dns::inspect(&r).unwrap().addrs, vec!["9.9.9.9".parse::<IpAddr>().unwrap()], "the expired answer");
         }
         let asked = hits.load(Ordering::SeqCst);
-        assert!(asked <= MAX_INFLIGHT, "{asked} refreshes in flight at once, the limit is {MAX_INFLIGHT}");
+        assert_eq!(asked, MAX_INFLIGHT, "{asked} refreshes in flight at once, expected {MAX_INFLIGHT}");
     }
 
     /// A lookup of the HTTPS filter that joined an app's query is released only once the answer

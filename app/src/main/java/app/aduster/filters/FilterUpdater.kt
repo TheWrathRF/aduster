@@ -770,7 +770,7 @@ object FilterUpdater {
         // Every part asked for once (one that failed too), and the bytes left for them.
         val asked = HashSet<String>()
         val left = java.util.concurrent.atomic.AtomicLong(includeBytes)
-        while (level.isNotEmpty() && depth < MAX_INCLUDE_DEPTH && left.get() >= 0) {
+        while (level.isNotEmpty() && depth < MAX_INCLUDE_DEPTH) {
             val named = level.distinct().filter { it !in asked }.mapNotNull { name -> URL(base, name).takeIf { it.host == base.host }?.let { name to it } }
             val todo = named.take(MAX_INCLUDES - asked.size)
             if (todo.size < named.size) error = "more than $MAX_INCLUDES included files; the rest were left out"
@@ -782,6 +782,17 @@ object FilterUpdater {
                     // A stored part without metadata (a catalog URL change, an unreadable meta.json)
                     // is still the good copy: a failed download keeps it.
                     val p = prev[name]?.takeIf { file.exists() } ?: if (file.exists()) PartMeta() else null
+                    // Once over budget, keep already-stored deeper parts for keepWithin to decide
+                    // (new parts drop first) instead of aborting the walk and deleting them.
+                    if (left.get() < 0) {
+                        val r = if (p != null) {
+                            left.addAndGet(-file.length())
+                            Fetch.NotModified(null)
+                        } else {
+                            Fetch.Failed(PARTS_TOO_LARGE)
+                        }
+                        return@async Triple(name, p, r)
+                    }
                     val r = limits.run(url.toString()) { fetch(url.toString(), file, p?.etag, p?.lastModified, p?.scan, p?.let { Held(it.heldBack, it.heldRules, it.heldSince) } ?: Held(), now, left) }
                     // A part kept as it is still takes its room.
                     if (r is Fetch.NotModified) left.addAndGet(-file.length())

@@ -12,6 +12,7 @@ import app.aduster.filters.ListMeta
 import app.aduster.filters.UpdatePhase
 import app.aduster.settings.Settings
 import app.aduster.settings.isHttpsListUrl
+import app.aduster.ui.DomainCheck
 import app.aduster.ui.LogItem
 import app.aduster.ui.QueryAction
 import app.aduster.ui.SiteCheck
@@ -20,42 +21,40 @@ import app.aduster.ui.common.failedSummary
 import app.aduster.ui.common.phaseWeights
 import app.aduster.ui.common.progressFraction
 import app.aduster.ui.common.progressLabel
+import app.aduster.ui.filters.EditorDraft
+import app.aduster.ui.filters.FilterTab
 import app.aduster.ui.filters.NOT_A_SITE_HINT
 import app.aduster.ui.filters.RULE_SYNTAX
 import app.aduster.ui.filters.SiteCheckStep
-import app.aduster.ui.filters.listUrlHint
-import app.aduster.ui.filters.gutterDigits
-import app.aduster.ui.filters.lineStarts
-import app.aduster.ui.filters.siteCheckStep
-import app.aduster.ui.settings.exclusionsSavedAfter
-import app.aduster.ui.settings.exclusionsToSave
-import app.aduster.ui.filters.SiteFixAction
-import app.aduster.ui.filters.EditorDraft
-import app.aduster.ui.filters.activeRuleCount
 import app.aduster.ui.filters.allowSiteRule
 import app.aduster.ui.filters.browserLines
+import app.aduster.ui.filters.dnsVerdict
 import app.aduster.ui.filters.failedListNames
-import app.aduster.ui.filters.filtersSummaryText
+import app.aduster.ui.filters.fixSiteCurrent
+import app.aduster.ui.filters.fixSitePrimaryFilled
 import app.aduster.ui.filters.fixSiteWhy
-import app.aduster.ui.filters.listDetail
-import app.aduster.ui.filters.listToggleDetail
+import app.aduster.ui.filters.gutterDigits
+import app.aduster.ui.filters.lineStarts
+import app.aduster.ui.filters.listMetaLine
+import app.aduster.ui.filters.listUrlHint
 import app.aduster.ui.filters.rulesEditorPlaceholder
 import app.aduster.ui.filters.showPageRulesSummary
-import app.aduster.ui.filters.siteFixActions
-import app.aduster.ui.filters.sitesHeading
+import app.aduster.ui.filters.siteCheckStep
+import app.aduster.ui.filters.summaryLineText
+import app.aduster.ui.filters.underPageHeading
 import app.aduster.ui.filters.updateButtonEnabled
-import app.aduster.ui.filters.updateLine
-import app.aduster.ui.filters.withNeverDecrypt
-import app.aduster.ui.filters.withoutNeverDecrypt
 import app.aduster.ui.log.LogLine
 import app.aduster.ui.log.offersNeverDecrypt
 import app.aduster.ui.log.proxySiteOf
 import app.aduster.ui.parseSiteCheck
+import app.aduster.ui.settings.exclusionsSavedAfter
+import app.aduster.ui.settings.exclusionsToSave
+import app.aduster.ui.share.ShareAction
+import app.aduster.ui.share.shareActions
 import com.sun.net.httpserver.HttpServer
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
-import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -64,10 +63,9 @@ import java.net.InetSocketAddress
 import java.nio.file.Files
 import java.util.Collections
 
-/** Pure logic tests for Filters header, phased update progress, Fix a site, copy fixes and separators. */
+/** Pure logic tests for Filters header, phased update progress, Fix a site, and editors. */
 class FiltersLogicTest {
-    /** One test serves lists from this computer, which the app refuses as a local address. */
-    /** The app's own refusal, put back after each test: a later test class must not run without it. */
+    /** Tests serving local HTTP lists temporarily clear the app's local-address refusal and restore it after each test. */
     private val appRefuse = app.aduster.filters.FilterUpdater.refuse
 
     @org.junit.Before
@@ -282,40 +280,73 @@ class FiltersLogicTest {
     }
 
     @Test
-    fun homeCountsPageRulesOnlyWhenTheyAreInUse() {
-        val meta = FilterMeta(compiledRules = 1200, webRules = 500)
-        assertEquals(1700, activeRuleCount(meta, available = true, httpsFiltering = true, caTrusted = true))
-        // Like Filters' header: no certificate, page filtering off, or a page engine that failed to build.
-        assertEquals(1200, activeRuleCount(meta, available = true, httpsFiltering = true, caTrusted = false))
-        assertEquals(1200, activeRuleCount(meta, available = true, httpsFiltering = false, caTrusted = true))
-        assertEquals(1200, activeRuleCount(meta.copy(webError = "compile failed"), available = true, httpsFiltering = true, caTrusted = true))
-    }
-
-    @Test
     fun fixASiteNamesTheBlockingListAsTheAppDoes() {
         val s = Settings()
         assertEquals("||ads.example^ from My rules", fixSiteWhy("||ads.example^", "user", s))
         assertEquals("||bank.example^ from AdGuard HTTPS exclusions (banks)", fixSiteWhy("||bank.example^", "adguard-https-banks", s))
         assertEquals("", fixSiteWhy(null, null, s))
+        assertTrue(fixSiteCurrent("first.example", "first.example"))
+        assertTrue(fixSiteCurrent(" https://First.example/path ", "first.example"))
+        assertFalse(fixSiteCurrent("second.example", "first.example"))
+        assertFalse(fixSiteCurrent("first.example", null))
+        assertFalse(fixSiteCurrent("not a site", "first.example"))
     }
 
     @Test
-    fun pageRulesCountShownOnlyWithTrustedCertificate() {
+    fun pausedOrStoppedFixSiteNeverClaimsToFilter() {
+        val now = 1_800_000_000_000L
+        val s = Settings(httpsFiltering = true)
+        val paused = SiteCheck(decrypted = true, filteringActive = false, reasons = emptyList())
+        val lines = browserLines(paused, s, pagesAvailable = true, userExcluded = false, now = now).map { it.first }
+        assertTrue(lines.toString(), "Page filtering paused" in lines)
+        assertTrue(lines.toString(), lines.none { "Filtered" in it || "filtered" in it.removePrefix("Page filtering") })
+        val on = browserLines(SiteCheck(true, true, emptyList()), s, true, false, now).map { it.first }
+        assertEquals(listOf("Page filtering active"), on)
+        assertEquals("Page filtering off", browserLines(null, Settings(), true, false).single().first)
+        assertEquals("Page filtering unavailable", browserLines(null, s, false, false).single().first)
+        assertEquals("Off", underPageHeading("Page filtering off"))
+        assertEquals("Active", underPageHeading("Page filtering active"))
+        assertEquals("Paused until 14:05", underPageHeading("Page filtering paused until 14:05"))
+        assertEquals("Not filtered", underPageHeading("Not filtered"))
+        val byYou = SiteCheck(false, true, listOf(SiteReason("paused_by_you", 600, null)))
+        assertTrue(browserLines(byYou, s, true, false, now).single().first.startsWith("Page filtering paused until "))
+        val passed = SiteCheck(false, true, listOf(SiteReason("passed_through", null, null)))
+        assertEquals("Passed through without filtering", browserLines(passed, s, true, false, now).single().first)
+        assertEquals("Not filtered", browserLines(SiteCheck(false, true, emptyList()), s, true, false, now).single().first)
+
+        val block = DomainCheck(blocked = true, rule = "||ads.example^", list = "user")
+        val allow = DomainCheck(blocked = false, rule = null, list = null)
+        assertEquals("DNS" to "Blocked", dnsVerdict(block, paused = false))
+        assertEquals("DNS rule" to "Block", dnsVerdict(block, paused = true))
+        assertEquals("DNS rule" to "Allow", dnsVerdict(allow, paused = true))
+        assertEquals("DNS rule" to "Block", dnsVerdict(block.copy(running = false), paused = false))
+        // Primary filled CTA only when fixing an active block, active page filter, or bypass.
+        assertTrue(fixSitePrimaryFilled(ShareAction.ALLOW, block))
+        assertFalse(fixSitePrimaryFilled(ShareAction.ALLOW, allow))
+        assertTrue(fixSitePrimaryFilled(ShareAction.PAUSE, allow))
+        assertTrue(fixSitePrimaryFilled(ShareAction.FILTER_AGAIN, allow))
+        assertFalse(fixSitePrimaryFilled(ShareAction.NEVER_DECRYPT, allow))
+    }
+
+    @Test
+    fun filtersHeaderSummaryReflectsStateAndFailures() {
         assertTrue(showPageRulesSummary(available = true, httpsFiltering = true, caTrusted = true))
         assertFalse(showPageRulesSummary(available = true, httpsFiltering = true, caTrusted = false))
         assertFalse(showPageRulesSummary(available = true, httpsFiltering = false, caTrusted = true))
         assertFalse(showPageRulesSummary(available = false, httpsFiltering = true, caTrusted = true))
 
         val now = 10_000_000L
-        val meta = FilterMeta(compiledRules = 1200, webRules = 500, lastRun = now - 30_000)
-        val withPages = filtersSummaryText(meta, listOf("adguard-dns"), pageRules = true, now = now)
-        val withoutPages = filtersSummaryText(meta, listOf("adguard-dns"), pageRules = false, now = now)
-        assertEquals("1,200 DNS rules, 500 page rules, updated just now", withPages)
-        assertEquals("1,200 DNS rules, updated just now", withoutPages)
-        assertFalse(withoutPages.contains("page rule"))
-
-        val withError = filtersSummaryText(meta.copy(webError = "disk full"), listOf("adguard-dns"), pageRules = true, now = now)
-        assertEquals("1,200 DNS rules, updated just now", withError)
+        val ok = ListMeta(rules = 1200, updatedAt = now - 40_000)
+        val old = ListMeta(rules = 1200, updatedAt = now - 30 * 3_600_000L)
+        val bad = ListMeta(error = "HTTP 500")
+        assertEquals("Updating lists…", summaryLineText(FilterMeta(), listOf("a"), updating = true, now = now))
+        assertEquals("Not updated yet", summaryLineText(FilterMeta(), listOf("a"), now = now))
+        assertEquals("Last updated just now", summaryLineText(FilterMeta(lists = mapOf("a" to ok), lastRun = now - 30_000), listOf("a"), now = now))
+        assertEquals("Last checked just now", summaryLineText(FilterMeta(lists = mapOf("a" to old), lastRun = now - 30_000), listOf("a"), now = now))
+        assertEquals("Last updated just now, 1 list failed", summaryLineText(FilterMeta(lists = mapOf("a" to ok, "b" to bad), lastRun = now - 30_000), listOf("a", "b"), now = now))
+        assertEquals("Checked just now, 2 lists failed", summaryLineText(FilterMeta(lists = mapOf("a" to bad, "b" to bad), lastRun = now - 30_000), listOf("a", "b"), now = now))
+        // Disabled lists with stale errors do not affect the header count.
+        assertEquals("Last updated just now", summaryLineText(FilterMeta(lists = mapOf("a" to ok, "gone" to bad), lastRun = now - 30_000), listOf("a"), now = now))
     }
 
     @Test
@@ -324,9 +355,6 @@ class FiltersLogicTest {
         val sOff = Settings(httpsFiltering = false)
 
         assertEquals("@@||shop.example^", allowSiteRule("shop.example"))
-        assertEquals("bank.example\nshop.example", withNeverDecrypt("bank.example", "shop.example"))
-        assertEquals("bank.example", withNeverDecrypt("bank.example", "BANK.example"))
-        assertEquals("bank.example", withoutNeverDecrypt("bank.example\nshop.example", "shop.example"))
 
         val normal = SiteCheck(decrypted = true, filteringActive = true, reasons = emptyList())
         val botBypassed = SiteCheck(decrypted = false, filteringActive = true, reasons = listOf(SiteReason("bot_check", 300, null)))
@@ -339,16 +367,16 @@ class FiltersLogicTest {
         assertTrue(passedThrough.bypassed)
         assertFalse(sensitive.bypassed)
 
-        assertEquals(listOf(SiteFixAction.ALLOW, SiteFixAction.NEVER_DECRYPT), siteFixActions("shop.example", sOn, normal, pagesAvailable = true, userExcluded = false))
-        assertEquals(listOf(SiteFixAction.FILTER_AGAIN, SiteFixAction.ALLOW, SiteFixAction.NEVER_DECRYPT), siteFixActions("shop.example", sOn, botBypassed, pagesAvailable = true, userExcluded = false))
-        assertEquals(listOf(SiteFixAction.FILTER_AGAIN, SiteFixAction.ALLOW, SiteFixAction.NEVER_DECRYPT), siteFixActions("shop.example", sOn, passedThrough, pagesAvailable = true, userExcluded = false))
-        assertEquals(listOf(SiteFixAction.NEVER_DECRYPT), siteFixActions("shop.example", sOn, alreadyAllowed, pagesAvailable = true, userExcluded = false))
-        assertEquals(listOf(SiteFixAction.NEVER_DECRYPT), siteFixActions("shop.example", sOn.copy(userRules = "@@||shop.example^"), normal, pagesAvailable = true, userExcluded = false))
+        assertEquals(listOf(ShareAction.PAUSE, ShareAction.ALLOW, ShareAction.NEVER_DECRYPT), shareActions("shop.example", sOn, normal, pagesAvailable = true, userExcluded = false))
+        assertEquals(listOf(ShareAction.FILTER_AGAIN, ShareAction.ALLOW, ShareAction.NEVER_DECRYPT), shareActions("shop.example", sOn, botBypassed, pagesAvailable = true, userExcluded = false))
+        assertEquals(listOf(ShareAction.FILTER_AGAIN, ShareAction.ALLOW, ShareAction.NEVER_DECRYPT), shareActions("shop.example", sOn, passedThrough, pagesAvailable = true, userExcluded = false))
+        assertEquals(listOf(ShareAction.NEVER_DECRYPT), shareActions("shop.example", sOn, alreadyAllowed, pagesAvailable = true, userExcluded = false))
+        assertEquals(listOf(ShareAction.PAUSE, ShareAction.NEVER_DECRYPT), shareActions("shop.example", sOn.copy(userRules = "@@||shop.example^"), normal, pagesAvailable = true, userExcluded = false))
         // A name under an allowed site is allowed already (the rule covers it), also without page filtering.
-        assertEquals(emptyList<SiteFixAction>(), siteFixActions("www.shop.example", sOff.copy(userRules = "@@||shop.example^"), null, pagesAvailable = true, userExcluded = false))
-        assertEquals(listOf(SiteFixAction.ALLOW), siteFixActions("shop.example", sOn, sensitive, pagesAvailable = true, userExcluded = false))
-        assertEquals(listOf(SiteFixAction.ALLOW), siteFixActions("shop.example", sOn, normal, pagesAvailable = true, userExcluded = true))
-        assertEquals(listOf(SiteFixAction.ALLOW), siteFixActions("shop.example", sOff, null, pagesAvailable = true, userExcluded = false))
+        assertEquals(emptyList<ShareAction>(), shareActions("www.shop.example", sOff.copy(userRules = "@@||shop.example^"), null, pagesAvailable = true, userExcluded = false))
+        assertEquals(listOf(ShareAction.ALLOW), shareActions("shop.example", sOn, sensitive, pagesAvailable = true, userExcluded = false))
+        assertEquals(listOf(ShareAction.PAUSE, ShareAction.ALLOW), shareActions("shop.example", sOn, normal, pagesAvailable = true, userExcluded = true))
+        assertEquals(listOf(ShareAction.ALLOW), shareActions("shop.example", sOff, null, pagesAvailable = true, userExcluded = false))
 
         // Log details: proxy site is present for connection rows, page-filtered rows, and folded lookup+connection rows, not plain DNS rows.
         val dnsOnly = LogLine.Query(listOf(LogItem(1, 0, "news.test", 1, 10, QueryAction.UPSTREAM, null, null, 0)))
@@ -387,25 +415,25 @@ class FiltersLogicTest {
     }
 
     @Test
-    fun dnsPickerNamesAreAllDistinctAndLabelDoesNotRepeatProtocol() {
-        val pickerNames = Upstreams.presets.map { Upstreams.pickerLabel(it) }
-        assertEquals("every DNS picker row must have a distinct name", pickerNames.size, pickerNames.toSet().size)
-        assertEquals("Cloudflare (DNS-over-HTTPS)", Upstreams.pickerLabel(Upstreams.byId("cloudflare-doh")))
-        assertEquals("Cloudflare (DNS-over-TLS)", Upstreams.pickerLabel(Upstreams.byId("cloudflare-dot")))
-        assertEquals("Quad9 (DNS-over-HTTPS)", Upstreams.pickerLabel(Upstreams.byId("quad9-doh")))
-        assertEquals("Quad9 (DNS-over-TLS)", Upstreams.pickerLabel(Upstreams.byId("quad9-dot")))
-        assertEquals("AdGuard (unfiltered, DNS-over-HTTPS)", Upstreams.pickerLabel(Upstreams.byId("adguard-doh")))
-        assertEquals("Network default", Upstreams.pickerLabel(Upstreams.byId("system")))
-        assertEquals("Custom", Upstreams.pickerLabel(Upstreams.byId("custom")))
+    fun dnsSheetTitlesAreDistinctAndLabelDoesNotRepeatProtocol() {
+        val titles = Upstreams.presets.map { Upstreams.sheetTitle(it) }
+        assertEquals("every DNS picker row must have a distinct name", titles.size, titles.toSet().size)
+        assertEquals("Cloudflare", Upstreams.sheetTitle(Upstreams.byId("cloudflare-doh")))
+        assertEquals("Cloudflare (DoT)", Upstreams.sheetTitle(Upstreams.byId("cloudflare-dot")))
+        assertEquals("Quad9", Upstreams.sheetTitle(Upstreams.byId("quad9-doh")))
+        assertEquals("Quad9 (DoT)", Upstreams.sheetTitle(Upstreams.byId("quad9-dot")))
+        assertEquals("AdGuard DNS", Upstreams.sheetTitle(Upstreams.byId("adguard-doh")))
+        assertEquals("Network default", Upstreams.sheetTitle(Upstreams.byId("system")))
+        assertEquals("Custom", Upstreams.sheetTitle(Upstreams.byId("custom")))
 
-        // Picker detail omits the protocol already shown in the picker row name.
-        assertEquals("1.1.1.1", Upstreams.pickerDetail(Upstreams.byId("cloudflare-doh")))
-        assertEquals("9.9.9.9, malware filtering", Upstreams.pickerDetail(Upstreams.byId("quad9-dot")))
+        assertEquals("DNS over HTTPS", Upstreams.sheetDetail(Upstreams.byId("cloudflare-doh")))
+        assertEquals("DNS over TLS", Upstreams.sheetDetail(Upstreams.byId("quad9-dot")))
+        assertEquals("DNS over HTTPS, unfiltered", Upstreams.sheetDetail(Upstreams.byId("adguard-doh")))
 
         // Upstreams.label prints the protocol once (not twice).
-        assertEquals("Cloudflare, DNS-over-HTTPS", Upstreams.label("cloudflare-doh", ""))
-        assertEquals("Cloudflare, DNS-over-TLS", Upstreams.label("cloudflare-dot", ""))
-        assertEquals("Quad9, DNS-over-HTTPS", Upstreams.label("quad9-doh", ""))
+        assertEquals("Cloudflare, DNS over HTTPS", Upstreams.label("cloudflare-doh", ""))
+        assertEquals("Cloudflare, DNS over TLS", Upstreams.label("cloudflare-dot", ""))
+        assertEquals("Quad9, DNS over HTTPS", Upstreams.label("quad9-doh", ""))
         assertEquals("Network default", Upstreams.label("system", ""))
         assertEquals("https://dns.example/q", Upstreams.label("custom", "https://dns.example/q"))
         assertEquals("Network default (custom address not valid)", Upstreams.label("custom", ""))
@@ -431,18 +459,17 @@ class FiltersLogicTest {
         for (p in Upstreams.presets) {
             assertFalse(p.label.contains(dot))
             assertFalse(p.detail.contains(dot))
-            assertFalse(Upstreams.pickerLabel(p).contains(dot))
-            assertFalse(Upstreams.pickerDetail(p).contains(dot))
+            assertFalse(Upstreams.sheetTitle(p).contains(dot))
+            assertFalse(Upstreams.sheetDetail(p).contains(dot))
             assertFalse(Upstreams.label(p.id, "").contains(dot))
         }
         val now = 10_000_000L
         val badMeta = FilterMeta(lists = mapOf("a" to ListMeta(rules = 10, error = "HTTP 500")), compiledRules = 10, lastRun = now - 5_000)
-        assertFalse(filtersSummaryText(badMeta, listOf("a"), pageRules = false, now = now).contains(dot))
-        assertFalse(updateLine(badMeta, listOf("a"), now).contains(dot))
-        assertFalse(listDetail(ListMeta(rules = 10, updatedAt = now - 5_000), now).contains(dot))
-        assertFalse(listDetail(ListMeta(rules = 10, error = "HTTP 500"), now).contains(dot))
-        assertFalse(sitesHeading("Allowed", 3).contains(dot))
-        assertFalse(sitesHeading("Blocked", 0).contains(dot))
+        assertFalse(summaryLineText(badMeta, listOf("a"), now = now).contains(dot))
+        val okRow = listMetaLine(ListMeta(rules = 10, updatedAt = now - 5_000), enabled = true, now = now)
+        assertFalse((okRow.rules.orEmpty() + okRow.updated.orEmpty()).contains(dot))
+        val badRow = listMetaLine(ListMeta(rules = 10, error = "HTTP 500"), enabled = true, now = now)
+        assertFalse((badRow.rules.orEmpty() + badRow.updated.orEmpty()).contains(dot))
 
         val parsed = parseSiteCheck("""{"proxy":true,"decrypted":false,"filtering_active":true,"reasons":[{"kind":"passed_through","reason":"tls_error","detail":"handshake"}]}""")!!
         assertEquals("tls error, handshake", parsed.reasons.single().detail)
@@ -577,17 +604,23 @@ class FiltersLogicTest {
     }
 
     @Test
-    fun aListWithOnlyDnsCoveredRulesShowsItsCount() {
-        val list = FilterCatalog.lists.first()
+    fun listMetaLineShowsDnsCoveredCountsAndFailures() {
         val now = 1_000_000L
         // Every hostname rule is enforced by the DNS layer: rules is 0, the list still has rules.
         val covered = ListMeta(rules = 0, dnsCovered = 12, updatedAt = now - 5_000)
-        assertEquals(listDetail(covered, now), listToggleDetail(list, covered, enabled = true, now = now))
-        assertEquals(list.summary, listToggleDetail(list, covered, enabled = false, now = now))
-        assertEquals(list.summary, listToggleDetail(list, ListMeta(), enabled = true, now = now))
-        assertEquals(list.summary, listToggleDetail(list, null, enabled = true, now = now))
-        val failed = ListMeta(error = "HTTP 500")
-        assertEquals(listDetail(failed, now), listToggleDetail(list, failed, enabled = true, now = now))
+        val on = listMetaLine(covered, enabled = true, now = now)
+        assertEquals("12 rules", on.rules)
+        assertEquals("Updated just now", on.updated)
+        assertFalse(on.failed)
+        val off = listMetaLine(covered, enabled = false, now = now)
+        assertEquals("12 rules", off.rules)
+        assertNull(off.updated)
+        val empty = listMetaLine(ListMeta(), enabled = true, now = now)
+        assertNull(empty.rules)
+        assertNull(empty.updated)
+        val failed = listMetaLine(ListMeta(error = "HTTP 500"), enabled = true, now = now)
+        assertEquals("Update failed", failed.updated)
+        assertTrue(failed.failed)
     }
 
     @Test
@@ -606,16 +639,6 @@ class FiltersLogicTest {
         val paused = SiteCheck(decrypted = false, filteringActive = false, reasons = emptyList())
         assertFalse(offersNeverDecrypt("site.example", on, paused, userExcluded = false))
         assertFalse(offersNeverDecrypt(null, on, decrypted, userExcluded = false))
-    }
-
-    /** The protocol name wraps after its hyphens, never in the middle of "HTTPS". */
-    @Test
-    fun theProtocolNameWrapsOnlyAtItsHyphens() {
-        val label = Upstreams.pickerLabel(Upstreams.byId("cloudflare-doh"))
-        val hinted = Upstreams.wrappable(label)
-        assertEquals(label, hinted.replace("\u200B", ""))
-        assertTrue(hinted.contains("DNS-\u200Bover-\u200BHTTPS"))
-        assertEquals("Custom", Upstreams.wrappable("Custom"))
     }
 
     /**
@@ -731,5 +754,13 @@ class FiltersLogicTest {
         assertTrue(d.changed)
         assertTrue("stored A\nB, not A", d.typed("A").changed)
         assertFalse(d.typed("A\nB").changed)
+    }
+
+    @Test
+    fun filterTabLabels() {
+        assertEquals(
+            listOf("All apps", "Browsers", "Custom"),
+            FilterTab.entries.map { it.label },
+        )
     }
 }

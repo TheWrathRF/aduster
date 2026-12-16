@@ -11,7 +11,6 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -23,19 +22,20 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
-import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
-import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
-import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.Snackbar
+import androidx.compose.material3.SnackbarDuration
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.SnackbarResult
 import androidx.compose.material3.Text
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
@@ -60,57 +60,77 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LifecycleEventEffect
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.repeatOnLifecycle
 import androidx.lifecycle.viewModelScope
+import app.aduster.filters.FilterCatalog
+import app.aduster.https.HttpsConfig
+import app.aduster.settings.Settings
 import app.aduster.ui.LogItem
 import app.aduster.ui.MainViewModel
 import app.aduster.ui.QueryAction
-import app.aduster.settings.Settings
 import app.aduster.ui.SiteCheck
+import app.aduster.ui.Sub
 import app.aduster.ui.appName
 import app.aduster.ui.clock
+import app.aduster.ui.common.ActionButton
+import app.aduster.ui.common.AdSheet
 import app.aduster.ui.common.AppIcon
-import app.aduster.ui.common.ChoiceDialog
+import app.aduster.ui.common.ChoiceSheet
 import app.aduster.ui.common.ClearLogDialog
 import app.aduster.ui.common.Corners
 import app.aduster.ui.common.FilterChip
 import app.aduster.ui.common.Gutter
 import app.aduster.ui.common.Haptics
 import app.aduster.ui.common.InputField
+import app.aduster.ui.common.InputKind
 import app.aduster.ui.common.Motion
 import app.aduster.ui.common.PillButton
 import app.aduster.ui.common.ScreenTitle
-import app.aduster.ui.common.Segmented
+import app.aduster.ui.common.SheetRow
 import app.aduster.ui.common.TextAction
+import app.aduster.ui.common.UnderlineTabs
 import app.aduster.ui.counted
+import app.aduster.ui.filters.NEVER_DECRYPT_ADDED
+import app.aduster.ui.filters.filterAgainText
 import app.aduster.ui.fmt
 import app.aduster.ui.micros
 import app.aduster.ui.theme.AdIcons
 import app.aduster.ui.theme.LocalPalette
 import app.aduster.ui.theme.Type
-import app.aduster.ui.theme.blockedTint
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.time.LocalDate
+import java.time.format.DateTimeFormatter
+import java.util.Locale
+import java.util.TimeZone
 
-private val KINDS = listOf("All", "Blocked", "Allowed")
+private val KINDS = listOf("All", "Blocked", "Filtered", "Allowed")
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
-fun LogScreen(vm: MainViewModel) {
+fun LogScreen(vm: MainViewModel, open: (Sub) -> Unit = {}) {
     val p = LocalPalette.current
     val ctx = LocalContext.current
     val view = LocalView.current
@@ -126,8 +146,11 @@ fun LogScreen(vm: MainViewModel) {
     var inBrowsers by rememberSaveable { mutableStateOf(false) }
     var pages by rememberSaveable { mutableStateOf(false) }
     var app by rememberSaveable { mutableStateOf<Int?>(null) }
-    var appDialog by remember { mutableStateOf(false) }
-    var clearDialog by remember { mutableStateOf(false) }
+    var appDialog by rememberSaveable { mutableStateOf(false) }
+    var optionsSheet by rememberSaveable { mutableStateOf(false) }
+    var daySheet by rememberSaveable { mutableStateOf(false) }
+    var showFilters by rememberSaveable { mutableStateOf(false) }
+    var clearDialog by rememberSaveable { mutableStateOf(false) }
     var selected by remember { mutableStateOf<LogLine.Query?>(null) }
     val iconVersion by vm.iconVersion.collectAsStateWithLifecycle()
     val pendingFilter by vm.pendingLogFilter.collectAsStateWithLifecycle()
@@ -143,10 +166,10 @@ fun LogScreen(vm: MainViewModel) {
 
     // Poll only while this screen is shown (not while the app sits in the background), and not
     // at all while the log is off.
-    val lifecycle = androidx.lifecycle.compose.LocalLifecycleOwner.current.lifecycle
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
     LaunchedEffect(lifecycle, s.logEnabled) {
         if (!s.logEnabled) return@LaunchedEffect
-        lifecycle.repeatOnLifecycle(androidx.lifecycle.Lifecycle.State.RESUMED) {
+        lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
             while (true) {
                 vm.pollLog()
                 delay(1000)
@@ -166,26 +189,39 @@ fun LogScreen(vm: MainViewModel) {
         }
     }
     val lines = rows.orEmpty()
-    val listName: (String) -> String = remember(s) { { id -> listLabel(id, s) } }
 
     // New rows: at the top of the list they slide in; further down the list stays put and the
     // line above it counts them instead.
     val listState = rememberSaveable(saver = LazyListState.Saver) { LazyListState() }
     val scope = rememberCoroutineScope()
     if (clearDialog) ClearLogDialog(vm.viewModelScope, { vm.clearLog() }) { clearDialog = false }
-    val undoBar = remember { androidx.compose.material3.SnackbarHostState() }
+    val undoBar = remember { SnackbarHostState() }
     // Saved with the list's place: coming back to the tab (or turning the phone) found it pinned
     // again and jumped to the top.
     var pinnedTop by rememberSaveable { mutableStateOf(listState.firstVisibleItemIndex == 0 && listState.firstVisibleItemScrollOffset < 24) }
     var seenSeq by rememberSaveable { mutableLongStateOf(0L) }
+    val clearVersion by vm.logClearVersion.collectAsStateWithLifecycle()
+    var lastClearVersion by rememberSaveable { mutableIntStateOf(clearVersion) }
     val topSeq = topSeqOf(lines)
     LaunchedEffect(listState) {
         snapshotFlow { Triple(listState.firstVisibleItemIndex, listState.firstVisibleItemScrollOffset, listState.isScrollInProgress) }
             .collect { (i, o, scrolling) -> if (scrolling) pinnedTop = i == 0 && o < 24 }
     }
-    LaunchedEffect(topSeq) {
-        if (pinnedTop) {
-            seenSeq = topSeq
+    LaunchedEffect(clearVersion) {
+        if (clearVersion != lastClearVersion) {
+            lastClearVersion = clearVersion
+            pinnedTop = true
+            seenSeq = 0L
+            listState.scrollToItem(0)
+        }
+    }
+    LaunchedEffect(entries.isEmpty(), logRead, rows != null, topSeq) {
+        if (rows == null && entries.isNotEmpty()) return@LaunchedEffect
+        val next = logPinAfterUpdate(LogScrollPin(pinnedTop, seenSeq), entries.isEmpty(), logRead, topSeq)
+        val wasPinned = pinnedTop
+        pinnedTop = next.pinnedTop
+        seenSeq = next.seenSeq
+        if ((entries.isEmpty() && logRead) || (wasPinned && next.pinnedTop)) {
             listState.scrollToItem(0)
         }
     }
@@ -201,79 +237,123 @@ fun LogScreen(vm: MainViewModel) {
         lastFilters = key
     }
     val fresh = if (pinnedTop) 0 else freshRows(lines, seenSeq)
-    val shownCount = remember(lines) { lines.count { it is LogLine.Query || it is LogLine.Offline } }
+    val extraActive = inBrowsers || pages || app != null
 
     Box(Modifier.fillMaxSize()) {
     Column(Modifier.fillMaxSize()) {
         ScreenTitle("Log") {
-            TextAction("Clear", color = p.muted) { clearDialog = true }
+            Box(
+                Modifier
+                    .size(48.dp)
+                    .clip(CircleShape)
+                    .clickable(role = Role.Button, onClickLabel = "Log options") { optionsSheet = true }
+                    .semantics { contentDescription = "Log options" },
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(AdIcons.More, null, tint = p.text2, modifier = Modifier.size(22.dp))
+            }
         }
-        InputField(query, { query = it }, "Filter by domain or app", Modifier.fillMaxWidth().padding(horizontal = Gutter), icon = AdIcons.Search)
+        if (s.logEnabled) {
+        InputField(query, { query = it }, "Search domains or apps", Modifier.fillMaxWidth().padding(horizontal = Gutter), icon = AdIcons.Search, kind = InputKind.SEARCH)
         Spacer(Modifier.height(4.dp))
-        // One of All / Blocked / Allowed with the app beside it; under them Browsers and Pages,
-        // which combine with both, and the rows left or the new ones above while reading further
-        // down (a line of its own: nothing covers the first row).
-        Row(
-            Modifier.horizontalScroll(rememberScrollState()).padding(horizontal = Gutter),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Segmented(KINDS, kind, { kind = it })
-            AppFilter(app?.let { appName(labels, it) }, onPick = { appDialog = true }, onClear = { app = null })
-        }
-        // Wraps at large fonts: the count or "N new" goes to a line of its own instead of being cut.
-        FlowRow(
-            Modifier.fillMaxWidth().padding(start = Gutter, end = 4.dp),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            itemVerticalAlignment = Alignment.CenterVertically,
-        ) {
-            FilterChip("Browsers", inBrowsers) { inBrowsers = it }
-            FilterChip("Pages", pages) { pages = it }
-            Spacer(Modifier.weight(1f))
-            if (fresh > 0) {
-                Row(
+        UnderlineTabs(
+            options = KINDS,
+            selected = kind,
+            onSelect = { kind = it },
+            trailing = {
+                Box(
                     Modifier
-                        .minimumInteractiveComponentSize()
-                        .clip(RoundedCornerShape(Corners.outer))
-                        .clickable(role = Role.Button) {
-                            scope.launch {
-                                listState.animateScrollToItem(0)
-                                pinnedTop = true
-                                seenSeq = topSeq
-                            }
-                        }
-                        .padding(horizontal = 12.dp, vertical = 6.dp),
-                    verticalAlignment = Alignment.CenterVertically,
+                        .size(48.dp)
+                        .clip(CircleShape)
+                        .clickable(role = Role.Button, onClickLabel = if (showFilters) "Hide filters" else "Show filters") { showFilters = !showFilters }
+                        .semantics { contentDescription = "Filter log" },
+                    contentAlignment = Alignment.Center,
                 ) {
-                    Icon(AdIcons.Up, null, tint = p.accent, modifier = Modifier.size(14.dp))
-                    Spacer(Modifier.width(6.dp))
-                    Text("${fmt(fresh)} new", style = Type.bodyStrong.copy(fontSize = Type.small.fontSize), color = p.accent, maxLines = 1)
+                    Icon(AdIcons.Tune, null, tint = if (extraActive || showFilters) p.accent else p.text2, modifier = Modifier.size(20.dp))
                 }
-            } else if (s.logEnabled && rows != null && entries.isNotEmpty()) {
-                Text(counted(shownCount, "row", "rows"), style = Type.small, color = p.muted, maxLines = 1, modifier = Modifier.padding(end = 12.dp))
+            },
+        )
+        }
+        if (s.logEnabled && (showFilters || extraActive || fresh > 0)) {
+            FlowRow(
+                Modifier.fillMaxWidth().padding(start = Gutter, end = Gutter, top = 8.dp, bottom = 2.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+                itemVerticalAlignment = Alignment.CenterVertically,
+            ) {
+                // All the chips while the bar is open; folded, only those in use, so what narrows
+                // the Log stays in view and can be cleared.
+                if (showFilters || inBrowsers) FilterChip("Browsers", inBrowsers) { inBrowsers = it }
+                if (showFilters || pages) FilterChip("Pages", pages) { pages = it }
+                if (showFilters || app != null) {
+                    AppFilter(app?.let { appName(labels, it) }, enabled = app != null || entries.any { !it.action.marker }, onPick = { appDialog = true }, onClear = { app = null })
+                }
+                if (extraActive) {
+                    TextAction("Clear", color = p.accent) {
+                        inBrowsers = false
+                        pages = false
+                        app = null
+                    }
+                }
+                if (fresh > 0) {
+                    Row(
+                        Modifier
+                            .minimumInteractiveComponentSize()
+                            .clip(RoundedCornerShape(Corners.outer))
+                            .clickable(role = Role.Button) {
+                                scope.launch {
+                                    listState.animateScrollToItem(0)
+                                    pinnedTop = true
+                                    seenSeq = topSeq
+                                }
+                            }
+                            .padding(horizontal = 12.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Icon(AdIcons.Up, null, tint = p.accent, modifier = Modifier.size(14.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("${fmt(fresh)} new", style = Type.bodyStrong.copy(fontSize = Type.small.fontSize), color = p.accent, maxLines = 1)
+                    }
+                }
             }
         }
 
         if (!s.logEnabled) {
-            Empty("The log is off", "Turn it on in Settings.")
+            Empty("Log is off") {
+                PillButton("Log settings", filled = true) { open(Sub.LOG_SETTINGS) }
+            }
         } else if (rows == null) {
             Box(Modifier.fillMaxSize())
         } else if (lines.none { it !is LogLine.Day }) {
-            Empty(if (entries.isEmpty()) "Nothing logged yet" else "Nothing matches")
+            if (entries.isEmpty()) {
+                Empty("No requests yet")
+            } else {
+                Empty("No matching requests") {
+                    TextAction("Clear filters", color = p.accent) {
+                        query = ""
+                        kind = 0
+                        inBrowsers = false
+                        pages = false
+                        app = null
+                    }
+                }
+            }
         } else {
             val today = localDay(System.currentTimeMillis())
             LazyColumn(Modifier.fillMaxSize(), state = listState, contentPadding = PaddingValues(bottom = 16.dp)) {
                 for (r in lines) {
                     when (r) {
                         // The day stays at the top while its rows scroll under it.
-                        is LogLine.Day -> stickyHeader(key = r.key, contentType = "day") { DayHeading(dayLabel(r.day, today)) }
+                        is LogLine.Day -> stickyHeader(key = r.key, contentType = "day") {
+                            DayHeading(dayLabel(r.day, today))
+                        }
                         is LogLine.Marker -> item(key = r.key, contentType = "marker") { MarkerRow(r.e, Modifier.animateItem(fadeInSpec = tween(Motion.MEDIUM), placementSpec = tween(Motion.LONG, easing = Motion.Emphasized), fadeOutSpec = tween(Motion.SHORT))) }
                         is LogLine.Offline -> item(key = r.key, contentType = "offline") { OfflineRow(r, Modifier.animateItem(fadeInSpec = tween(Motion.MEDIUM), placementSpec = tween(Motion.LONG, easing = Motion.Emphasized), fadeOutSpec = tween(Motion.SHORT))) }
                         is LogLine.Query -> item(key = r.key, contentType = "row") {
                             val mod = Modifier.animateItem(fadeInSpec = tween(Motion.MEDIUM), placementSpec = tween(Motion.LONG, easing = Motion.Emphasized), fadeOutSpec = tween(Motion.SHORT))
                             val icon = remember(iconVersion, r.e.uid) { vm.appIconForUid(r.e.uid) }
                             LogRow(
-                                r, appName(labels, r.e.uid), icon, mod, listName,
+                                r, appName(labels, r.e.uid), icon, mod,
                                 onLongClick = {
                                     Haptics.longPress(view)
                                     copy(ctx, r.e.name)
@@ -286,9 +366,50 @@ fun LogScreen(vm: MainViewModel) {
         }
     }
     // Under an action from the Log: what changed, with Undo.
-    androidx.compose.material3.SnackbarHost(undoBar, Modifier.align(Alignment.BottomCenter).padding(horizontal = Gutter, vertical = 12.dp)) { d ->
-        androidx.compose.material3.Snackbar(d, containerColor = p.surfaceHigh, contentColor = p.text, actionColor = p.accent, shape = RoundedCornerShape(Corners.outer))
+    SnackbarHost(undoBar, Modifier.align(Alignment.BottomCenter).padding(horizontal = Gutter, vertical = 12.dp)) { d ->
+        Snackbar(d, containerColor = p.surfaceHigh, contentColor = p.text, actionColor = p.accent, shape = RoundedCornerShape(Corners.outer))
     }
+    }
+
+    val days = remember(rows) { logDays(rows.orEmpty()) }
+    if (optionsSheet) {
+        val canClear = s.logEnabled && entries.isNotEmpty()
+        AdSheet("Log options", onDismiss = { optionsSheet = false }) {
+            if (s.logEnabled && days.size > 1) {
+                SheetRow("Choose day", showChevron = true) {
+                    optionsSheet = false
+                    daySheet = true
+                }
+                Box(Modifier.fillMaxWidth().height(1.dp).background(p.line))
+            }
+            SheetRow("Log settings", showChevron = true) {
+                optionsSheet = false
+                open(Sub.LOG_SETTINGS)
+            }
+            Box(Modifier.fillMaxWidth().height(1.dp).background(p.line))
+            SheetRow("Clear log", titleColor = p.blocked, enabled = canClear) {
+                optionsSheet = false
+                clearDialog = true
+            }
+        }
+    }
+
+    if (daySheet) {
+        val today = localDay(System.currentTimeMillis())
+        ChoiceSheet(
+            "Choose day",
+            days,
+            Long.MIN_VALUE,
+            label = { dayLabel(it, today) },
+            onDismiss = { daySheet = false },
+        ) { d ->
+            daySheet = false
+            val at = lines.indexOfFirst { it is LogLine.Day && it.day == d }
+            if (at >= 0) {
+                pinnedTop = at == 0
+                scope.launch { listState.animateScrollToItem(at) }
+            }
+        }
     }
 
     if (appDialog) {
@@ -296,7 +417,7 @@ fun LogScreen(vm: MainViewModel) {
         // Counted once per log, not once per app row on every redraw (up to 10,000 entries each).
         val counts = remember(entries) { entries.filterNot { it.action.marker }.groupingBy { it.uid }.eachCount() }
         val apps = counts.entries.sortedByDescending { it.value }.map { it.key }
-        ChoiceDialog(
+        ChoiceSheet(
             "Show one app",
             apps,
             app ?: Int.MIN_VALUE,
@@ -318,8 +439,8 @@ fun LogScreen(vm: MainViewModel) {
                 scope.launch {
                     if (!saved.await()) return@launch
                     undoBar.currentSnackbarData?.dismiss()
-                    val r2 = undoBar.showSnackbar(text, actionLabel = "Undo", duration = androidx.compose.material3.SnackbarDuration.Long)
-                    if (r2 == androidx.compose.material3.SnackbarResult.ActionPerformed) undo()
+                    val r2 = undoBar.showSnackbar(text, actionLabel = "Undo", duration = SnackbarDuration.Long)
+                    if (r2 == SnackbarResult.ActionPerformed) undo()
                 }
             },
         ) { selected = null }
@@ -327,34 +448,70 @@ fun LogScreen(vm: MainViewModel) {
 }
 
 @Composable
-private fun AppFilter(name: String?, onPick: () -> Unit, onClear: () -> Unit) {
+private fun AppFilter(name: String?, enabled: Boolean = true, onPick: () -> Unit, onClear: () -> Unit) {
     val p = LocalPalette.current
     val shape = RoundedCornerShape(Corners.outer)
-    // A chip like the others: "App ▾" opens the list of apps; filled with the app's name while one is picked.
+    if (name == null) {
+        Row(
+            Modifier
+                .minimumInteractiveComponentSize()
+                .clip(shape)
+                .border(1.dp, p.edge, shape)
+                .clickable(enabled = enabled, role = Role.Button, onClickLabel = "Show one app", onClick = onPick)
+                .heightIn(min = 36.dp)
+                .padding(start = 14.dp, end = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text("App", style = Type.bodyStrong.copy(fontSize = 14.sp), color = p.muted, maxLines = 1)
+            val rtl = LocalLayoutDirection.current == LayoutDirection.Rtl
+            Icon(AdIcons.Chevron, null, tint = p.muted, modifier = Modifier.padding(start = 4.dp).size(16.dp).rotate(if (rtl) -90f else 90f))
+        }
+        return
+    }
+    // Sibling touch targets: tapping the name changes the app, tapping × clears it, never nested.
     Row(
         Modifier
-            .minimumInteractiveComponentSize()
             .clip(shape)
-            .then(if (name != null) Modifier.background(p.surfaceHigh) else Modifier.border(1.dp, p.line, shape))
-            .clickable(role = Role.Button, onClickLabel = "Show one app", onClick = onPick)
-            .heightIn(min = 36.dp)
-            .padding(start = 14.dp, end = if (name != null) 6.dp else 10.dp),
+            .background(p.surfaceHigh),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Text(name ?: "App", style = Type.bodyStrong.copy(fontSize = Type.heading.fontSize), color = if (name != null) p.text else p.muted, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.widthIn(max = 160.dp))
-        if (name != null) {
-            // As tall as the chip (a 48 dp box made the filled chip grow from 36 to 48 dp); a
-            // target smaller than 48 dp still takes touches up to 48 dp around it.
-            Box(
-                Modifier.size(36.dp).clip(RoundedCornerShape(50)).clickable(role = Role.Button, onClick = onClear),
-                contentAlignment = Alignment.Center,
-            ) {
-                Icon(AdIcons.Close, "Show all apps", tint = p.muted, modifier = Modifier.size(18.dp))
-            }
-        } else {
-            Icon(AdIcons.Chevron, null, tint = p.muted, modifier = Modifier.padding(start = 4.dp).size(16.dp).rotate(90f))
+        Box(
+            Modifier
+                .minimumInteractiveComponentSize()
+                .clickable(role = Role.Button, onClickLabel = "Show one app", onClick = onPick)
+                .heightIn(min = 36.dp)
+                .padding(start = 14.dp, end = 6.dp),
+            contentAlignment = Alignment.Center,
+        ) {
+            Text(name, style = Type.bodyStrong.copy(fontSize = 14.sp), color = p.text, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.widthIn(max = 160.dp))
+        }
+        Box(
+            Modifier
+                .minimumInteractiveComponentSize()
+                .size(36.dp)
+                .clip(CircleShape)
+                .clickable(role = Role.Button, onClickLabel = "Show all apps", onClick = onClear),
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(AdIcons.Close, "Show all apps", tint = p.muted, modifier = Modifier.size(18.dp))
         }
     }
+}
+
+/** Log scroll-pinning state across new entries and clears. */
+internal data class LogScrollPin(val pinnedTop: Boolean, val seenSeq: Long)
+
+/**
+ * Updates scroll-pinning when entries change: clearing the log (empty once read) re-pins at top
+ * with sequence 0 so new entries never trigger a stale "N new" banner; an empty or rewound log
+ * never leaves [seenSeq] above [topSeq].
+ */
+internal fun logPinAfterUpdate(pin: LogScrollPin, entriesEmpty: Boolean, logRead: Boolean, topSeq: Long): LogScrollPin = when {
+    !logRead && entriesEmpty -> pin
+    entriesEmpty && logRead -> LogScrollPin(pinnedTop = true, seenSeq = 0L)
+    pin.pinnedTop -> LogScrollPin(pinnedTop = true, seenSeq = topSeq)
+    topSeq < pin.seenSeq -> LogScrollPin(pinnedTop = false, seenSeq = topSeq)
+    else -> pin
 }
 
 /**
@@ -392,23 +549,24 @@ internal sealed class LogLine(val key: Any) {
 internal val LogItem.connection: Boolean get() = qtype == 0 && action != QueryAction.FILTERED
 
 /**
- * Whether [e] is shown: [kind] 0 all, 1 blocked, 2 allowed (answered: a failed lookup was never
- * allowed); [inBrowsers] only browsers' lookups and what the page filter saw; [pages] only what
- * the page filter saw (connections and requests in pages); [app] one app; [query] part of the
- * domain or the app's name. Pause and resume markers divide the list whatever the view, but not
- * a search or one app's rows.
+ * Whether [e] is shown: [kind] 0 all, 1 blocked, 2 filtered (in a page), 3 allowed (answered: a
+ * failed lookup was never allowed); [inBrowsers] only browsers' lookups and what the page filter
+ * saw; [pages] only what the page filter saw (connections and requests in pages); [app] one app;
+ * [query] part of the domain or the app's name. Pause and resume markers divide the list whatever
+ * the view, but not a search or one app's rows.
  */
 internal fun logMatches(e: LogItem, kind: Int, inBrowsers: Boolean, pages: Boolean, app: Int?, query: String, browsers: Set<Int>, appName: (Int) -> String): Boolean {
     val q = query.trim().lowercase()
     if (e.action.marker) return q.isEmpty() && app == null
     if (kind == 1 && !e.action.blocked) return false
-    if (kind == 2 && !e.action.answered) return false
+    if (kind == 2 && e.action != QueryAction.FILTERED) return false
+    if (kind == 3 && !e.action.answered) return false
     // Other apps' connections go through the proxy too (qtype 0): only browsers' rows count.
     val browser = e.uid in browsers || e.action == QueryAction.FILTERED
     if (pages && (e.qtype != 0 || !browser)) return false
     if (inBrowsers && !browser) return false
     if (app != null && e.uid != app) return false
-    return q.isEmpty() || e.name.contains(q) || appName(e.uid).lowercase().contains(q)
+    return q.isEmpty() || e.name.contains(q, ignoreCase = true) || e.page?.contains(q, ignoreCase = true) == true || appName(e.uid).lowercase().contains(q)
 }
 
 /** Blocked, answered, or neither (failed): only entries of one kind share a row; an AAAA left out by IPv4-only answers keeps a row of its own. */
@@ -555,55 +713,77 @@ private fun newestTime(l: LogLine): Long = when (l) {
     is LogLine.Day -> 0
 }
 
-/** The newest entry's sequence in [rows]. */
-internal fun topSeqOf(rows: List<LogLine>): Long = rows.firstOrNull { it !is LogLine.Day }?.let { newestSeq(it) } ?: 0L
+/** The newest query/offline entry's sequence in [rows] (ignores negative restart markers). */
+internal fun topSeqOf(rows: List<LogLine>): Long = rows.firstOrNull { it is LogLine.Query || it is LogLine.Offline }?.let { newestSeq(it) } ?: 0L
 
 /** Rows with an entry newer than [seenSeq]: a lookup of three record types is one new row. */
 internal fun freshRows(rows: List<LogLine>, seenSeq: Long): Int =
     rows.count { (it is LogLine.Query || it is LogLine.Offline) && newestSeq(it) > seenSeq }
 
-internal fun localDay(ms: Long): Long = Math.floorDiv(ms + java.util.TimeZone.getDefault().getOffset(ms), 86_400_000L)
+/** The days the Log's [lines] hold, newest first, once each (Log options › Choose day). */
+internal fun logDays(lines: List<LogLine>): List<Long> = lines.filterIsInstance<LogLine.Day>().map { it.day }.distinct()
+
+internal fun localDay(ms: Long): Long = Math.floorDiv(ms + TimeZone.getDefault().getOffset(ms), 86_400_000L)
 
 /** A day divider's words: "Today", "Yesterday", or the date ("27 Sep", with the year when it is another). */
 internal fun dayLabel(day: Long, today: Long): String = when (day) {
     today -> "Today"
     today - 1 -> "Yesterday"
     else -> {
-        val d = java.time.LocalDate.ofEpochDay(day)
-        d.format(if (d.year == java.time.LocalDate.ofEpochDay(today).year) dayFormat else yearFormat)
+        val d = LocalDate.ofEpochDay(day)
+        d.format(if (d.year == LocalDate.ofEpochDay(today).year) dayFormat else yearFormat)
     }
 }
 
-private val dayFormat = java.time.format.DateTimeFormatter.ofPattern("d MMM", java.util.Locale.US)
-private val yearFormat = java.time.format.DateTimeFormatter.ofPattern("d MMM yyyy", java.util.Locale.US)
+private val dayFormat = DateTimeFormatter.ofPattern("d MMM", Locale.US)
+private val yearFormat = DateTimeFormatter.ofPattern("d MMM yyyy", Locale.US)
 
 /** A list's name for its id as the engines record it ("hagezi-pro" → "HaGeZi Pro"); "user" is My rules. */
-internal fun listLabel(id: String, s: app.aduster.settings.Settings): String = when (id) {
+internal fun listLabel(id: String, s: Settings): String = when (id) {
     "user" -> "My rules"
-    else -> app.aduster.filters.FilterCatalog.all(s).firstOrNull { it.id == id }?.name ?: app.aduster.filters.FilterCatalog.byIdAny(id)?.name ?: id
+    else -> FilterCatalog.all(s).firstOrNull { it.id == id }?.name ?: FilterCatalog.byIdAny(id)?.name ?: id
 }
 
-/** What happened, in a word at the row's right; nothing for a plain answer. */
-internal fun statusWord(r: LogLine.Query): String = when (r.e.action) {
-    QueryAction.BLOCKED, QueryAction.BLOCKED_CNAME -> "Blocked"
-    QueryAction.FILTERED -> "Page"
-    QueryAction.FAILED -> "Failed"
-    QueryAction.CACHE, QueryAction.STALE -> "Cached"
-    QueryAction.NO_IPV6 -> "No IPv6"
-    QueryAction.UNKNOWN -> "Other"
+/** What happened, in a word at the row's right, matching what [DecisionTag] draws. */
+internal fun rowTag(a: QueryAction): String = when {
+    a == QueryAction.BLOCKED || a == QueryAction.BLOCKED_CNAME -> "Blocked"
+    a == QueryAction.FILTERED -> "Filtered"
+    a == QueryAction.NO_IPV6 -> "IPv4 only"
+    a.answered -> "Allowed"
+    a == QueryAction.FAILED -> "Failed"
+    a == QueryAction.UNKNOWN -> "Other"
     else -> ""
 }
 
-/** A row's second line: the app, with the page a request was blocked on ("Chrome on news.test") or the list that blocked the name ("Chrome, HaGeZi Multi PRO"). */
-internal fun secondLine(r: LogLine.Query, app: String, listName: (String) -> String = { it }): String {
-    val e = r.e
-    return when {
-        e.action == QueryAction.FILTERED -> e.page?.takeIf { it != e.name }?.let { "$app on $it" } ?: app
-        // "?" is what a refused connection carries when the rule's list is not known.
-        e.action.blocked -> e.list?.takeIf { it.isNotBlank() && it != "?" }?.let { "$app, ${listName(it)}" } ?: app
-        else -> app
-    }
+/** What happened, in a word at the row's right; matches [rowTag]. */
+internal fun statusWord(r: LogLine.Query): String = rowTag(r.e.action)
+
+/** Single spoken line for a Log row so TalkBack never repeats the tag or reads internal labels. */
+internal fun logRowSpeech(r: LogLine.Query, app: String): String = buildString {
+    append(r.e.name)
+    val tag = if (r.e.action == QueryAction.FILTERED) "Blocked in a page" else rowTag(r.e.action)
+    if (tag.isNotEmpty()) append(", ").append(tag)
+    append(", ").append(app)
+    logPageHost(r.e)?.let { append(" on ").append(it) }
+    append(", ").append(clock(r.newest.time))
+    if (r.count > 1) append(", ").append(r.count).append(" times")
 }
+
+/** How a row's word is drawn: blocked (coral, with its icon), answered (teal, "Allowed"), a failure (amber), or quiet. */
+internal enum class Tone { BLOCKED, ALLOWED, WARN, QUIET }
+
+/** The specific outcomes first: a page block is a block, an AAAA left out by IPv4-only answers is not "Allowed". */
+internal fun decisionTone(a: QueryAction): Tone = when {
+    a.blocked -> Tone.BLOCKED
+    a == QueryAction.NO_IPV6 -> Tone.QUIET
+    a.answered -> Tone.ALLOWED
+    a == QueryAction.FAILED -> Tone.WARN
+    else -> Tone.QUIET
+}
+
+/** The host page shown on its own quiet line when a subresource was blocked inside a different page. */
+internal fun logPageHost(e: LogItem): String? =
+    if (e.action == QueryAction.FILTERED && e.page != null && e.page != e.name) e.page else null
 
 @Composable
 private fun OfflineRow(r: LogLine.Offline, modifier: Modifier) {
@@ -636,80 +816,151 @@ private fun MarkerRow(e: LogItem, modifier: Modifier) {
 
 private fun copy(ctx: Context, text: String) {
     ctx.getSystemService(Context.CLIPBOARD_SERVICE).let { it as ClipboardManager }.setPrimaryClip(ClipData.newPlainText("domain", text))
-    Toast.makeText(ctx, "Copied $text", Toast.LENGTH_SHORT).show()
+    Toast.makeText(ctx, COPIED, Toast.LENGTH_SHORT).show()
 }
 
-/** The app icon's column: 24 dp and the space after it; texts and hairlines start after it. */
-private val IconColumn: Dp = 36.dp
+/** Said after a copy: never the domain itself (a long or private name flashing on screen). */
+internal const val COPIED = "Domain copied"
 
-/** A day's divider on the page colour, lined up with the rows' text. */
+/** The app icon's column: 28 dp and the space after it; texts and hairlines start after it. */
+private val IconColumn: Dp = 40.dp
+
+/** A day's divider on the page colour, at the screen's gutter (lined up with the rows' app icons). */
 @Composable
 private fun DayHeading(label: String) {
     val p = LocalPalette.current
     Text(
         label,
         style = Type.heading,
-        color = p.text2,
+        color = p.muted,
         modifier = Modifier
             .fillMaxWidth()
             .background(p.bg)
-            .padding(start = Gutter, top = 14.dp, bottom = 6.dp)
+            .padding(start = Gutter, end = Gutter, top = 16.dp, bottom = 6.dp)
             .semantics { heading() },
     )
 }
 
 /**
- * One row of the ledger, flat on the page: the app's icon, the domain (and how many times), the
- * app with the page or list; the time and a word for what happened at the right. A blocked row
- * has a bar in the blocked colour at its start and a faint wash of it; a hairline under each row.
+ * One row of the ledger, flat on the page with a bottom hairline indented to the text column:
+ * the app's icon, the domain (with repeat count), the app name (plus host page for page blocks),
+ * and the decision tag with timestamp aligned at the right.
  */
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
-private fun LogRow(r: LogLine.Query, app: String, icon: ImageBitmap?, modifier: Modifier, listName: (String) -> String, onLongClick: () -> Unit, onClick: () -> Unit) {
+private fun LogRow(r: LogLine.Query, app: String, icon: ImageBitmap?, modifier: Modifier, onLongClick: () -> Unit, onClick: () -> Unit) {
     val p = LocalPalette.current
     val e = r.e
-    val blocked = e.action.blocked
+    val tone = decisionTone(e.action)
     val word = statusWord(r)
+    val pageHost = logPageHost(e)
+    val time = clock(r.newest.time)
+    // From 130 %: stack status and time below the text column so narrow rows never clip.
+    val stack = LocalDensity.current.fontScale > 1.3f
     Row(
         modifier
             .fillMaxWidth()
-            .background(if (blocked) p.blockedTint() else Color.Transparent)
             .drawBehind {
-                if (blocked) drawRect(p.blocked, size = Size(3.dp.toPx(), size.height))
-                val x = (Gutter + IconColumn).toPx()
-                drawRect(p.line, topLeft = Offset(x, size.height - 1f), size = Size(size.width - x, 1f))
+                val inset = (Gutter + IconColumn).toPx()
+                val gutter = Gutter.toPx()
+                val left = if (layoutDirection == LayoutDirection.Rtl) gutter else inset
+                val right = if (layoutDirection == LayoutDirection.Rtl) size.width - inset else size.width - gutter
+                drawRect(p.line, topLeft = Offset(left, size.height - 1f), size = Size((right - left).coerceAtLeast(0f), 1f))
             }
-            .combinedClickable(onClick = onClick, onLongClick = onLongClick, onLongClickLabel = "Copy the domain")
-            .semantics { stateDescription = if (r.count > 1) "${e.action.label}, ${r.count} times" else e.action.label }
-            .heightIn(min = 52.dp)
-            .padding(start = Gutter, end = Gutter, top = 7.dp, bottom = 7.dp),
+            .combinedClickable(onClick = onClick, onLongClick = onLongClick, onLongClickLabel = "Copy domain")
+            .clearAndSetSemantics { contentDescription = logRowSpeech(r, app) }
+            .heightIn(min = 62.dp)
+            .padding(start = Gutter, end = Gutter, top = 10.dp, bottom = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        AppIcon(icon, Modifier.size(24.dp))
-        Spacer(Modifier.width(IconColumn - 24.dp))
+        AppIcon(icon, Modifier.size(28.dp))
+        Spacer(Modifier.width(IconColumn - 28.dp))
         Column(Modifier.weight(1f)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Text(e.name, style = Type.domain, color = if (blocked) p.text else p.text2, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false))
-                if (r.count > 1) Text("×${fmt(r.count)}", style = Type.time, color = p.muted, maxLines = 1, modifier = Modifier.padding(start = 6.dp))
+                Text(e.name, style = Type.domain, color = p.text, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false))
+                if (r.count > 1) {
+                    Spacer(Modifier.width(6.dp))
+                    Box(
+                        Modifier
+                            .clip(RoundedCornerShape(6.dp))
+                            .background(p.surfaceHigh)
+                            .padding(horizontal = 5.dp, vertical = 1.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(
+                            "×${fmt(r.count)}",
+                            style = Type.nav.copy(fontSize = 11.sp, fontWeight = FontWeight.Medium, lineHeight = 14.sp, fontFeatureSettings = "tnum"),
+                            color = p.text2,
+                            maxLines = 1,
+                        )
+                    }
+                }
             }
-            Text(secondLine(r, app, listName), style = Type.small, color = p.muted, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Spacer(Modifier.height(2.dp))
+            Text(app, style = Type.small, color = p.muted, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            if (pageHost != null) {
+                Spacer(Modifier.height(2.dp))
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Icon(AdIcons.Browser, null, tint = p.muted, modifier = Modifier.size(12.dp))
+                    Spacer(Modifier.width(4.dp))
+                    Text(pageHost, style = Type.nav, color = p.muted, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
+            }
+            if (stack) {
+                Spacer(Modifier.height(4.dp))
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                    itemVerticalAlignment = Alignment.CenterVertically,
+                ) {
+                    DecisionTag(tone, word)
+                    Text(time, style = Type.time, color = p.muted, maxLines = 1)
+                }
+            }
         }
-        Spacer(Modifier.width(12.dp))
-        Column(horizontalAlignment = Alignment.End) {
-            Text(clock(r.newest.time), style = Type.time, color = p.muted, maxLines = 1)
-            if (word.isNotEmpty()) Text(word, style = Type.small, color = if (blocked) p.blocked else p.muted, maxLines = 1)
+        if (!stack) {
+            Spacer(Modifier.width(12.dp))
+            Column(horizontalAlignment = Alignment.End) {
+                DecisionTag(tone, word)
+                Spacer(Modifier.height(2.dp))
+                Text(time, style = Type.time, color = p.muted, maxLines = 1)
+            }
         }
     }
 }
 
 @Composable
-private fun Empty(title: String, detail: String? = null) {
+private fun DecisionTag(tone: Tone, word: String, modifier: Modifier = Modifier) {
     val p = LocalPalette.current
-    Column(Modifier.fillMaxWidth().padding(Gutter).padding(top = 40.dp)) {
-        Text(title, style = Type.bodyStrong, color = p.text)
+    val strong = Type.small.copy(fontWeight = FontWeight.Medium)
+    when (tone) {
+        Tone.BLOCKED -> Row(modifier, verticalAlignment = Alignment.CenterVertically) {
+            Icon(AdIcons.Block, null, tint = p.blocked, modifier = Modifier.size(14.dp))
+            Spacer(Modifier.width(4.dp))
+            Text(word, style = strong, color = p.blocked, maxLines = 1)
+        }
+        Tone.ALLOWED -> Row(modifier, verticalAlignment = Alignment.CenterVertically) {
+            Icon(AdIcons.Allow, null, tint = p.accent, modifier = Modifier.size(14.dp))
+            Spacer(Modifier.width(4.dp))
+            Text(word, style = strong, color = p.accent, maxLines = 1)
+        }
+        Tone.WARN -> if (word.isNotEmpty()) Text(word, style = Type.small, color = p.warn, maxLines = 1, modifier = modifier)
+        Tone.QUIET -> if (word.isNotEmpty()) Text(word, style = Type.small, color = p.muted, maxLines = 1, modifier = modifier)
+    }
+}
+
+@Composable
+private fun Empty(title: String, detail: String? = null, action: (@Composable () -> Unit)? = null) {
+    val p = LocalPalette.current
+    Column(Modifier.fillMaxWidth().padding(Gutter).padding(top = 48.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+        Text(title, style = Type.dialogTitle, color = p.text)
         if (detail != null) {
-            Spacer(Modifier.height(4.dp))
+            Spacer(Modifier.height(6.dp))
             Text(detail, style = Type.small, color = p.muted)
+        }
+        if (action != null) {
+            Spacer(Modifier.height(8.dp))
+            action()
         }
     }
 }
@@ -726,7 +977,6 @@ internal fun proxySiteOf(r: LogLine.Query, browsers: Set<Int>): String? =
 internal fun offersNeverDecrypt(site: String?, s: Settings, check: SiteCheck?, userExcluded: Boolean): Boolean =
     site != null && s.httpsFiltering && check != null && check.filteringActive && !userExcluded && check.reasons.none { it.kind == "never_decrypt" }
 
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun Details(r: LogLine.Query, app: String, vm: MainViewModel, onOnlyApp: () -> Unit, onChanged: (String, Deferred<Boolean>, () -> Unit) -> Unit, onDismiss: () -> Unit) {
     val p = LocalPalette.current
@@ -735,8 +985,8 @@ private fun Details(r: LogLine.Query, app: String, vm: MainViewModel, onOnlyApp:
     val e = r.e
     fun rule(text: String, said: String) {
         Haptics.confirm(view)
-        val saved = vm.addUserRule(text)
-        onChanged(said, saved) { vm.undoAddedRule() }
+        val (saved, undo) = vm.addUserRuleWithUndo(text)
+        onChanged(said, saved, undo)
         onDismiss()
     }
     val s by vm.settings.collectAsStateWithLifecycle()
@@ -746,104 +996,118 @@ private fun Details(r: LogLine.Query, app: String, vm: MainViewModel, onOnlyApp:
     LaunchedEffect(proxySite) {
         if (proxySite != null) siteCheck = withContext(Dispatchers.IO) { vm.checkSite(proxySite) }
     }
-    ModalBottomSheet(onDismissRequest = onDismiss, containerColor = p.surface, dragHandle = null) {
-        Column(Modifier.verticalScroll(rememberScrollState()).padding(horizontal = Gutter).padding(top = 24.dp, bottom = 16.dp).navigationBarsPadding()) {
-            Text(e.action.label, style = Type.heading, color = if (e.action.blocked) p.blocked else p.muted)
+    val whenText = buildString {
+        val day = dayLabel(localDay(r.newest.time), localDay(System.currentTimeMillis()))
+        append("$day at ${clock(r.newest.time)}")
+        if (r.count > 1) append(" (×${fmt(r.count)})")
+    }
+    AdSheet(e.name, onDismiss = onDismiss) {
+        Text(whenText, style = Type.small, color = p.muted)
+        Spacer(Modifier.height(12.dp))
+        // The title stops at three lines: a long name is also given whole, where it scrolls.
+        if (e.name.length > 32) Field("Domain", e.name, mono = true)
+        Field("App", app)
+        Field(
+            "Result", e.action.label,
+            valueColor = when (decisionTone(e.action)) {
+                Tone.BLOCKED -> p.blocked
+                Tone.ALLOWED -> p.accent
+                else -> p.text
+            },
+        )
+        Field("Type", r.types)
+        e.list?.takeIf { it != "?" }?.let { Field("Matched list", listLabel(it, s)) }
+        e.page?.let { Field("On page", it) }
+        e.path?.let { Field("Request", it, mono = true) }
+        e.rule?.let { Field("Rule", it, mono = true) }
+        if (e.micros > 0) Field("Response", micros(e.micros))
+        Spacer(Modifier.height(18.dp))
+        val page = e.page
+        if (e.action == QueryAction.FILTERED && page != null) {
+            ActionButton("Allow on $page", Modifier.fillMaxWidth(), filled = true) {
+                rule("@@||${e.name}^\$domain=$page", "Allowed on $page")
+            }
             Spacer(Modifier.height(8.dp))
-            Text(e.name, style = Type.title.copy(fontSize = Type.title.fontSize * 0.8f), color = p.text)
-            Spacer(Modifier.height(16.dp))
-            Field("App", app)
-            Field("Time", if (r.count > 1) "${clock(r.newest.time)}, ${r.count} times since ${clock(r.oldest.time)}" else clock(r.newest.time))
-            Field("Type", r.types)
-            // A request inside a page: where it was made and what it asked for, apart from the rule.
-            e.page?.let { Field("On page", it) }
-            e.path?.let { Field("Request", it, mono = true) }
-            if (e.micros > 0) Field("Answered in", micros(e.micros))
-            e.rule?.let { Field("Rule", it, mono = true) }
-            e.list?.takeIf { it != "?" }?.let { Field("From", listLabel(it, s)) }
-            Spacer(Modifier.height(20.dp))
-            val page = e.page
-            if (e.action == QueryAction.FILTERED && page != null) {
-                // Allowing a page request must not unfilter a whole site. The first action
-                // allows this host only on pages of that site (a page rule); the second is
-                // the plain "everywhere" rule, explained.
-                PillButton("Allow on $page", Modifier.fillMaxWidth(), filled = true) {
-                    rule("@@||${e.name}^\$domain=$page", "${e.name} allowed on $page")
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                ActionButton("Allow everywhere", Modifier.weight(1f), filled = false) {
+                    rule("@@||${e.name}^", "Allowed everywhere")
                 }
-                Spacer(Modifier.height(10.dp))
-                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                    PillButton("Allow everywhere", Modifier.weight(1f)) {
-                        rule("@@||${e.name}^", "${e.name} allowed everywhere; its pages are no longer filtered")
-                    }
-                    PillButton("Copy") {
-                        copy(ctx, e.name)
-                        onDismiss()
-                    }
-                }
-            } else Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                if (e.action.blocked) {
-                    // One user rule, @@||name^: the domain is allowed everywhere, for every app
-                    // and in every page (and pages on it are no longer filtered).
-                    PillButton("Allow everywhere", Modifier.weight(1f), filled = true) { rule("@@||${e.name}^", "${e.name} allowed") }
-                } else {
-                    PillButton("Block this domain", Modifier.weight(1f), filled = true) { rule("||${e.name}^", "${e.name} blocked") }
-                }
-                PillButton("Copy") {
+                ActionButton("Copy", filled = false) {
                     copy(ctx, e.name)
                     onDismiss()
                 }
             }
-            Spacer(Modifier.height(4.dp))
-            if (e.uid >= 0) TextAction("Show only $app", color = p.muted, onClick = onOnlyApp)
-            // Leave the app out of protection altogether (Settings › Excluded apps).
-            // A binder call: asked off the main thread, never while drawing.
-            val packages by produceState(emptySet<String>(), e.uid) {
-                value = if (e.uid >= Process.FIRST_APPLICATION_UID) withContext(Dispatchers.IO) { vm.packagesOf(e.uid) } else emptySet()
+        } else Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            if (e.action.blocked) {
+                ActionButton("Allow this site", Modifier.weight(1f), filled = true) { rule("@@||${e.name}^", "Site allowed") }
+            } else {
+                ActionButton("Block this site", Modifier.weight(1f), filled = true) { rule("||${e.name}^", "Site blocked") }
             }
-            val added = packages - s.excludedApps
+            ActionButton("Copy", filled = false) {
+                copy(ctx, e.name)
+                onDismiss()
+            }
+        }
+        val packages by produceState(emptySet<String>(), e.uid) {
+            value = if (e.uid >= Process.FIRST_APPLICATION_UID) withContext(Dispatchers.IO) { vm.packagesOf(e.uid) } else emptySet()
+        }
+        val added = packages - s.excludedApps
+        val site = proxySite
+        val secondary = buildList<Triple<String, Color, () -> Unit>> {
+            if (e.uid >= 0) add(Triple("Show only $app", p.text, onOnlyApp))
             if (added.isNotEmpty()) {
-                TextAction("Exclude $app", color = p.muted) {
-                    Haptics.confirm(view)
-                    val saved = vm.update { it.copy(excludedApps = it.excludedApps + added) }
-                    onChanged("$app excluded from protection", saved) { vm.update { it.copy(excludedApps = it.excludedApps - added) } }
-                    onDismiss()
-                }
+                add(
+                    Triple("Exclude $app", p.text) {
+                        Haptics.confirm(view)
+                        val saved = vm.update { it.copy(excludedApps = it.excludedApps + added) }
+                        onChanged("$app excluded", saved) { vm.update { it.copy(excludedApps = it.excludedApps - added) } }
+                        onDismiss()
+                    },
+                )
             }
-            // What the page filter saw: its site can be left undecrypted (Page filtering › Never decrypted).
-            // The row's site as the page filter saw it, also when its lookup and connection are one row.
-            val site = proxySite
             if (site != null && offersNeverDecrypt(site, s, siteCheck, vm.userExcludes(site, s))) {
-                TextAction("Never decrypt $site", color = p.muted) {
-                    Haptics.confirm(view)
-                    val saved = vm.update { it.copy(httpsExclusions = (it.httpsExclusions.trim() + "\n" + site).trim()) }
-                    onChanged("$site is no longer decrypted", saved) {
-                        vm.update { cur -> cur.copy(httpsExclusions = cur.httpsExclusions.lines().filterNot { it.trim() == site }.joinToString("\n").trim()) }
-                    }
-                    onDismiss()
-                }
-            }
-            // A site the page engine automatically passed through can be filtered again right here.
-            if (proxySite != null && siteCheck?.bypassed == true) {
-                TextAction("Filter again", color = p.accent) {
-                    Haptics.confirm(view)
-                    onDismiss()
-                    vm.viewModelScope.launch {
-                        val ok = vm.unbypass(proxySite)
-                        withContext(Dispatchers.Main) {
-                            Toast.makeText(ctx, if (ok) "$proxySite is filtered again" else "$proxySite was not bypassed any more", Toast.LENGTH_SHORT).show()
+                add(
+                    Triple("Never decrypt $site", p.text) {
+                        Haptics.confirm(view)
+                        val saved = vm.update { it.copy(httpsExclusions = HttpsConfig.withNeverDecrypt(it.httpsExclusions, site)) }
+                        onChanged(NEVER_DECRYPT_ADDED, saved) {
+                            vm.update { cur -> cur.copy(httpsExclusions = HttpsConfig.withoutNeverDecrypt(cur.httpsExclusions, site)) }
                         }
-                    }
-                }
+                        onDismiss()
+                    },
+                )
+            }
+            if (proxySite != null && siteCheck?.bypassed == true) {
+                add(
+                    Triple("Filter again", p.accent) {
+                        Haptics.confirm(view)
+                        onDismiss()
+                        vm.viewModelScope.launch {
+                            val ok = vm.unbypass(proxySite)
+                            withContext(Dispatchers.Main) {
+                                Toast.makeText(ctx, filterAgainText(ok), Toast.LENGTH_SHORT).show()
+                            }
+                        }
+                    },
+                )
+            }
+        }
+        if (secondary.isNotEmpty()) {
+            Spacer(Modifier.height(10.dp))
+            secondary.forEachIndexed { idx, (label, color, act) ->
+                if (idx > 0) Box(Modifier.fillMaxWidth().height(1.dp).background(p.line))
+                SheetRow(label, titleColor = color, onClick = act)
             }
         }
     }
 }
 
 @Composable
-private fun Field(label: String, value: String, mono: Boolean = false) {
+private fun Field(label: String, value: String, mono: Boolean = false, valueColor: Color = LocalPalette.current.text) {
     val p = LocalPalette.current
-    Row(Modifier.fillMaxWidth().padding(vertical = 5.dp)) {
-        Text(label, style = Type.small, color = p.muted, modifier = Modifier.width(96.dp))
-        Text(value, style = if (mono) Type.mono else Type.small, color = p.text, modifier = Modifier.weight(1f))
+    Row(Modifier.fillMaxWidth().padding(vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+        Text(label, style = Type.small, color = p.muted, modifier = Modifier.width(104.dp))
+        Text(value, style = if (mono) Type.mono else Type.body, color = valueColor, modifier = Modifier.weight(1f))
     }
+    Box(Modifier.fillMaxWidth().height(1.dp).background(p.line))
 }

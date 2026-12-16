@@ -79,7 +79,32 @@ object SettingsBackup {
         /** An Aduster settings file of a newer format than this app reads. */
         data object Newer : Read
         data object NotSettings : Read
+        /** Larger than any settings file ([MAX_IMPORT_BYTES]). */
+        data object TooLarge : Read
+        /** The file could not be opened or read. */
+        data object Unreadable : Read
     }
+
+    /**
+     * Reads the file [open] gives (closed after) and tells what it is: settings, a newer
+     * Aduster's file, other JSON, a file too large to be settings, or one that cannot be read.
+     */
+    fun readStream(open: () -> java.io.InputStream?, current: Settings, pages: Boolean = true, appName: (String) -> String = { it }): Read {
+        val text = try {
+            val input = open() ?: return Read.Unreadable
+            input.use { readCapped(it) } ?: return Read.TooLarge
+        } catch (_: Exception) {
+            return Read.Unreadable
+        }
+        return read(text, current, pages, appName)
+    }
+
+    /** The settings changed since the import that left them as [imported] (what an import never changes left out). */
+    fun changedSinceImport(current: Settings, imported: Settings): Boolean =
+        current.copy(enabled = false, pausedUntil = 0) != imported.copy(enabled = false, pausedUntil = 0)
+
+    /** An import (or its undo) that turns the request log off drops the rows the screen holds. */
+    fun importClearsLog(before: Settings, after: Settings): Boolean = before.logEnabled && !after.logEnabled
 
     /**
      * What [text] is: settings to preview, a file of a newer Aduster, or not a settings file (a
@@ -111,11 +136,11 @@ object SettingsBackup {
         var s = decoded
         val lists = s.customLists.filter { it.addable() }
         if (lists.size != s.customLists.size) {
-            notes += "${app.aduster.ui.counted(s.customLists.size - lists.size, "custom list")} left out: a list needs an https address and a name"
+            notes += "Skipped ${app.aduster.ui.counted(s.customLists.size - lists.size, "custom list")} (needs a name and HTTPS address)"
             s = s.copy(customLists = lists)
         }
         if (s.upstream == "custom" && !app.aduster.core.Upstreams.validCustom(s.customUpstream)) {
-            notes += "DNS server: kept, the file's custom address is not valid"
+            notes += "Kept your DNS server (backup address is invalid)"
             s = s.copy(upstream = current.upstream, customUpstream = current.customUpstream)
         }
         return Read.Ok(Preview(s, summary(current, s, pages, appName) + notes))
@@ -149,10 +174,10 @@ object SettingsBackup {
 
     private fun onOff(b: Boolean) = if (b) "on" else "off"
 
-    /** A single value: "new (now old)" when it differs. */
+    /** A single value: "current → imported" when it differs. */
     private fun value(read: (Settings) -> String) = { old: Settings, new: Settings, _: (String) -> String ->
         val (before, after) = read(old) to read(new)
-        if (before == after) null else "$after (now $before)"
+        if (before == after) null else "$before → $after"
     }
 
     /**
@@ -190,16 +215,35 @@ object SettingsBackup {
         Field("Block DNS bypass", "blockDnsBypass", change = value { onOff(it.blockDnsBypass) }),
         Field("Excluded apps", "excludedApps") { old, new, name -> members(old.excludedApps, new.excludedApps, name) },
         Field("Page filtering", "httpsFiltering", pages = true, change = value { onOff(it.httpsFiltering) }),
-        Field("Never-decrypted sites of your own", "httpsExclusions", pages = true) { old, new, _ -> members(hosts(old), hosts(new)) { it } },
+        Field("Never decrypted", "httpsExclusions", pages = true) { old, new, _ -> members(hosts(old), hosts(new)) { it } },
         Field("IPv4-only answers", "ipv4Only", change = value { onOff(it.ipv4Only) }),
         Field("Reply to blocked lookups", "blockMode", change = value { it.blockMode.label }),
-        Field("Lifetime of blocked answers", "blockedTtl", change = value { "${it.blockedTtl} s" }),
-        Field("Block disguised trackers", "cnameCheck", change = value { onOff(it.cnameCheck) }),
+        Field("Blocked answer TTL", "blockedTtl", change = value { "${it.blockedTtl} s" }),
+        Field("Check aliases", "cnameCheck", change = value { onOff(it.cnameCheck) }),
         Field("Optimistic cache", "optimisticCache", change = value { onOff(it.optimisticCache) }),
-        Field("Keep a log", "logEnabled", change = value { onOff(it.logEnabled) }),
+        Field("Request log", "logEnabled", change = value { onOff(it.logEnabled) }),
         Field("Log size", "logSize", change = value { "${it.logSize} entries" }),
         Field("Show app names", "resolveApps", change = value { onOff(it.resolveApps) }),
     )
+
+    /** The rules a text holds, as lines (blank lines and comments left out). */
+    private fun ruleLines(text: String): List<String> = text.lines().filterNot { app.aduster.filters.UserRules.isComment(it) }.map { it.trim() }
+
+    /**
+     * My rules before and after: "My rules: 8 → 12 (5 added, 1 removed)", which also names rules
+     * replaced at the same count; "My rules: 8, unchanged".
+     */
+    private fun rulesLine(old: String, new: String): String {
+        val before = app.aduster.filters.UserRules.ruleCount(old)
+        val after = app.aduster.filters.UserRules.ruleCount(new)
+        // Counted as lines, duplicates too, so before + added - removed is always after.
+        val a = ruleLines(old).groupingBy { it }.eachCount()
+        val b = ruleLines(new).groupingBy { it }.eachCount()
+        if (a == b) return "My rules: ${app.aduster.ui.fmt(after)}, unchanged"
+        val added = b.entries.sumOf { (r, n) -> (n - (a[r] ?: 0)).coerceAtLeast(0) }
+        val removed = a.entries.sumOf { (r, n) -> (n - (b[r] ?: 0)).coerceAtLeast(0) }
+        return "My rules: ${app.aduster.ui.fmt(before)} → ${app.aduster.ui.fmt(after)} (${app.aduster.ui.fmt(added)} added, ${app.aduster.ui.fmt(removed)} removed)"
+    }
 
     /** Fields an import leaves as they are (protection on or off, a pause): see `MainViewModel.replaceSettings`. */
     val KEPT_FIELDS = setOf("enabled", "pausedUntil")
@@ -213,8 +257,8 @@ object SettingsBackup {
      * import changes it, apps by [appName].
      */
     private fun summary(old: Settings, new: Settings, pages: Boolean, appName: (String) -> String): List<String> = buildList {
-        add("${app.aduster.ui.counted(app.aduster.filters.UserRules.ruleCount(new.userRules), "rule")} of your own (now ${app.aduster.filters.UserRules.ruleCount(old.userRules)})")
-        add("${app.aduster.ui.counted(new.customLists.size, "custom list")}, ${app.aduster.ui.counted(new.listOverrides.size, "list switch", "list switches")}")
+        add(rulesLine(old.userRules, new.userRules))
+        add("${app.aduster.ui.counted(new.customLists.size, "custom list")}, ${app.aduster.ui.counted(new.listOverrides.size, "list override")}")
         // The lists a shared file would subscribe this phone to, by name and host.
         customLists(old, new)?.let { add("Custom lists: $it") }
         for (f in FIELDS) {

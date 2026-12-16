@@ -24,6 +24,10 @@ import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.ProgressBarRangeInfo
+import androidx.compose.ui.semantics.progressBarRangeInfo
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import app.aduster.filters.UpdatePhase
 import app.aduster.ui.theme.LocalPalette
@@ -68,6 +72,14 @@ internal fun progressFraction(phase: UpdatePhase, done: Int, total: Int, withPag
     }
 }
 
+/**
+ * The part of the track an indeterminate bar fills at sweep position [pos]. With animations off
+ * ("Remove animations") the sweep never moves, so the bar stands still across the middle of the
+ * track instead of the empty track it showed.
+ */
+internal fun indeterminateSpan(pos: Float, moving: Boolean): ClosedFloatingPointRange<Float> =
+    if (!moving) 0.3f..0.7f else pos.coerceIn(0f, 1f)..(pos + 0.35f).coerceIn(0f, 1f)
+
 /** Warning line naming the visible lists that failed, truncated when many fail at once. */
 internal fun failedSummary(failed: List<String>, maxNames: Int = 3): String? {
     if (failed.isEmpty()) return null
@@ -102,7 +114,7 @@ fun ProgressStrip(
     ) {
         Column(Modifier.fillMaxWidth().padding(horizontal = Gutter + 4.dp, vertical = 6.dp)) {
             if (phase != null) {
-                Text(progressLabel(phase, done, total), style = Type.small, color = p.accent)
+                Text(progressLabel(phase, done, total), style = Type.small, color = p.text2)
                 Spacer(Modifier.height(6.dp))
                 val fraction = progressFraction(phase, done, total, withPages)
                 if (fraction != null) {
@@ -130,7 +142,7 @@ private fun DeterminateBar(fraction: Float, fill: Color, track: Color) {
         tween(Motion.LONG, easing = Motion.Emphasized),
         label = "update progress",
     )
-    Canvas(Modifier.fillMaxWidth().height(3.dp)) {
+    Canvas(Modifier.fillMaxWidth().height(3.dp).semantics { progressBarRangeInfo = ProgressBarRangeInfo(fraction.coerceIn(0f, 1f), 0f..1f) }) {
         val r = size.height / 2f
         val radius = CornerRadius(r, r)
         drawRoundRect(track, cornerRadius = radius)
@@ -140,6 +152,8 @@ private fun DeterminateBar(fraction: Float, fill: Color, track: Color) {
 
 @Composable
 private fun IndeterminateBar(fill: Color, track: Color) {
+    val ctx = LocalContext.current
+    val moving = android.provider.Settings.Global.getFloat(ctx.contentResolver, android.provider.Settings.Global.ANIMATOR_DURATION_SCALE, 1f) > 0f
     val transition = rememberInfiniteTransition(label = "indeterminate")
     val pos by transition.animateFloat(
         initialValue = -0.35f,
@@ -147,12 +161,13 @@ private fun IndeterminateBar(fill: Color, track: Color) {
         animationSpec = infiniteRepeatable(tween(1100, easing = LinearEasing), RepeatMode.Restart),
         label = "progress sweep",
     )
-    Canvas(Modifier.fillMaxWidth().height(3.dp)) {
+    Canvas(Modifier.fillMaxWidth().height(3.dp).semantics { progressBarRangeInfo = ProgressBarRangeInfo.Indeterminate }) {
         val r = size.height / 2f
         val radius = CornerRadius(r, r)
         drawRoundRect(track, cornerRadius = radius)
-        val start = (pos * size.width).coerceIn(0f, size.width)
-        val end = ((pos + 0.35f) * size.width).coerceIn(0f, size.width)
+        val span = indeterminateSpan(pos, moving)
+        val start = span.start * size.width
+        val end = span.endInclusive * size.width
         if (end > start) {
             drawRoundRect(fill, topLeft = Offset(start, 0f), size = Size(end - start, size.height), cornerRadius = radius)
         }

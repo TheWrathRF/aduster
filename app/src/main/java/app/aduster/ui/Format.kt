@@ -18,8 +18,6 @@ fun counted(n: Long, word: String, plural: String = word + "s"): String = "${fmt
 
 fun counted(n: Int, word: String, plural: String = word + "s"): String = counted(n.toLong(), word, plural)
 
-fun percent(r: Double): String = if (r <= 0.0) "0%" else if (r < 0.1) "%.1f%%".format(Locale.US, r * 100) else "%.0f%%".format(Locale.US, r * 100)
-
 /** In the current time zone (a SimpleDateFormat would keep the zone it was made in). */
 fun clock(ms: Long): String = timeFmt.format(Instant.ofEpochMilli(ms).atZone(ZoneId.systemDefault()))
 

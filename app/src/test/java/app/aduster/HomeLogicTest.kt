@@ -1,5 +1,7 @@
 package app.aduster
 
+import app.aduster.filters.FilterMeta
+import app.aduster.filters.ListMeta
 import app.aduster.https.Browser
 import app.aduster.ui.DayStat
 import app.aduster.ui.LogFilterRequest
@@ -11,32 +13,41 @@ import app.aduster.ui.historySlots
 import app.aduster.ui.home.FIRST_RUN_TITLE
 import app.aduster.ui.home.FIRST_RUN_VPN_NOTE
 import app.aduster.ui.home.PAUSE_CHOICES
-import app.aduster.ui.home.SetupFix
-import app.aduster.ui.home.weekDescription
-import app.aduster.ui.home.weekTrend
-import app.aduster.ui.home.homeSetupRow
+import app.aduster.ui.home.barFraction
+import app.aduster.ui.home.dayDescription
+import app.aduster.ui.home.homeListsDetail
 import app.aduster.ui.home.isFirstRun
+import app.aduster.ui.home.pauseSheetNote
 import app.aduster.ui.home.rulesDetail
 import app.aduster.ui.home.stateTitle
 import app.aduster.ui.home.statusDetail
+import app.aduster.ui.home.weekTrend
 import app.aduster.ui.log.logMatches
+import app.aduster.ui.pageFilteringStatus
 import app.aduster.ui.parseSiteCheck
+import app.aduster.ui.settings.CertStep
+import app.aduster.ui.settings.RETREATS_HEADING
 import app.aduster.ui.settings.browserFilterRows
-import app.aduster.ui.settings.certificateStepsFolded
+import app.aduster.ui.settings.certStep
+import app.aduster.ui.settings.diagnosticsBannerDetail
 import app.aduster.ui.settings.exitLines
+import app.aduster.ui.settings.formatFingerprint
 import app.aduster.ui.settings.installStep
+import app.aduster.ui.settings.invalidLinesNote
 import app.aduster.ui.settings.isChromiumBrowser
 import app.aduster.ui.settings.licenceTitle
+import app.aduster.ui.settings.pageStatusFine
+import app.aduster.ui.settings.retreatName
 import app.aduster.ui.settings.timelineLines
 import app.aduster.ui.settings.upstreamLabel
 import app.aduster.vpn.ProcessExits
 import app.aduster.vpn.Timeline
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
-import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.time.LocalDate
 import java.util.TimeZone
 
 /** Pure logic tests for Home, Page filtering setup, Diagnostics copy and separator cleanup. */
@@ -64,21 +75,15 @@ class HomeLogicTest {
     }
 
     @Test
-    fun weekChartDescriptionAndTrend() {
-        val zero = historySlots(emptyList(), DayStat(0, 0, 0), slots = 7)
-        assertEquals("Blocked per day: no data yet", weekDescription(zero))
+    fun weekChartBarsDescriptionsAndTrend() {
+        assertEquals(0f, barFraction(0, 50))
+        assertEquals(0.5f, barFraction(25, 50))
+        val monday = LocalDate.of(2026, 12, 14).toEpochDay()
+        assertEquals("Monday, 12 blocked, selected", dayDescription(monday, isToday = false, DayStat(monday, 40, 12), selected = true))
+        assertEquals("Today, 0 blocked", dayDescription(monday, isToday = true, DayStat(monday, 4, 0), selected = false))
+        assertEquals("Monday, no data", dayDescription(monday, isToday = false, null, selected = false))
 
-        val one = historySlots(emptyList(), DayStat(100, 10, 5), slots = 7)
-        assertEquals("Blocked in the last 1 day: 5, today 5", weekDescription(one))
-
-        val five = historySlots(
-            listOf(DayStat(96, 10, 10), DayStat(97, 10, 20), DayStat(98, 10, 30), DayStat(99, 10, 40)),
-            DayStat(100, 10, 50),
-            slots = 7,
-        )
-        assertEquals("Blocked in the last 5 days: 150, today 50", weekDescription(five))
-
-        // Day one and the first week: no earlier week, no badge.
+        // Day one and the first week: no earlier week, no trend.
         assertNull(weekTrend(historySlots(emptyList(), DayStat(100, 10, 5), slots = 14)))
         assertNull(weekTrend(historySlots(listOf(DayStat(95, 10, 10)), DayStat(100, 10, 5), slots = 14)))
         // 100 the week before, 118 this week.
@@ -87,8 +92,7 @@ class HomeLogicTest {
         assertEquals("+18% vs last week", weekTrend(historySlots(before + week, DayStat(100, 50, 18), slots = 14)))
         assertEquals("−50% vs last week", weekTrend(historySlots(before, DayStat(100, 50, 50), slots = 14)))
         assertEquals("Same as last week", weekTrend(historySlots(before, DayStat(100, 50, 100), slots = 14)))
-        // Installed late on the last day of the earlier week: one evening is not a week to compare with
-        // (it read "+69900% vs last week").
+        // Installed late on the last day of the earlier week: partial week is not compared.
         val evening = listOf(DayStat(93, 10, 5)) + (94L..99L).map { DayStat(it, 900, 500) }
         assertNull(weekTrend(historySlots(evening, DayStat(100, 900, 500), slots = 14)))
     }
@@ -99,24 +103,24 @@ class HomeLogicTest {
         assertEquals("Paused", stateTitle(Protection.PAUSED))
         assertEquals("Off", stateTitle(Protection.OFF))
 
-        assertEquals("DNS and browser pages", statusDetail(Protection.ON, httpsActive = true, pausedUntil = 0))
-        assertEquals("DNS only", statusDetail(Protection.ON, httpsActive = false, pausedUntil = 0))
-        assertNull(statusDetail(Protection.ON, httpsActive = false, pausedUntil = 0, unknown = true))
-        assertEquals("Until you resume", statusDetail(Protection.PAUSED, httpsActive = false, pausedUntil = Long.MAX_VALUE))
-        assertEquals("Not filtering", statusDetail(Protection.OFF, httpsActive = false, pausedUntil = 0))
+        assertNull(statusDetail(Protection.ON, pausedUntil = 0))
+        assertNull(statusDetail(Protection.OFF, pausedUntil = 0))
+        assertEquals("Until you resume", statusDetail(Protection.PAUSED, pausedUntil = Long.MAX_VALUE))
+        assertEquals("IPv4-only answers stay on", pauseSheetNote(ipv4Only = true))
+        assertNull(pauseSheetNote(ipv4Only = false))
 
         val zone = TimeZone.getDefault()
         try {
             TimeZone.setDefault(TimeZone.getTimeZone("UTC"))
             val at1430 = 14 * 3_600_000L + 30 * 60_000L
-            assertEquals("Until 14:30", statusDetail(Protection.PAUSED, httpsActive = true, pausedUntil = at1430))
+            assertEquals("Resumes at 14:30", statusDetail(Protection.PAUSED, pausedUntil = at1430))
         } finally {
             TimeZone.setDefault(zone)
         }
     }
 
     @Test
-    fun pauseChoicesAndDurationsMatchSpec() {
+    fun pauseChoicesAndDurations() {
         assertEquals(
             listOf("5 min" to 5, "15 min" to 15, "1 hour" to 60, "Until you resume" to 0),
             PAUSE_CHOICES.map { it.label to it.minutes },
@@ -134,38 +138,27 @@ class HomeLogicTest {
         assertFalse(
             isFirstRun(
                 running = false,
-                stats = Stats.EMPTY.copy(day = 20_000L, history = listOf(app.aduster.ui.DayStat(19_999L, 40L, 2L))),
+                stats = Stats.EMPTY.copy(day = 20_000L, history = listOf(DayStat(19_999L, 40L, 2L))),
                 timeline = emptyList(),
             ),
         )
-        assertTrue(FIRST_RUN_VPN_NOTE.contains("VPN connection"))
+        assertEquals("Filtering stays on this phone", FIRST_RUN_TITLE)
+        assertTrue(FIRST_RUN_VPN_NOTE.contains("local VPN"))
         assertFalse(FIRST_RUN_VPN_NOTE.contains(midDot))
     }
 
     @Test
-    fun homeSetupRowShowsForStrictPrivateDnsOrUnsetPageFiltering() {
-        // Strict Private DNS takes priority over page filtering setup.
-        val dns = homeSetupRow(privateDnsStrict = true, httpsAvailable = true, httpsOn = false, caInstalled = false)
-        assertNotNull(dns)
-        assertEquals("Setup", dns!!.title)
-        assertEquals(SetupFix.PRIVATE_DNS, dns.fix)
-        assertTrue(dns.warn)
-
-        // Strict Private DNS also shows in builds without page filtering.
-        val dnsOnlyBuild = homeSetupRow(privateDnsStrict = true, httpsAvailable = false, httpsOn = false, caInstalled = false)
-        assertEquals(SetupFix.PRIVATE_DNS, dnsOnlyBuild?.fix)
-
-        // Page filtering never set up in a build that supports it.
-        val https = homeSetupRow(privateDnsStrict = false, httpsAvailable = true, httpsOn = false, caInstalled = false)
-        assertNotNull(https)
-        assertEquals("Setup", https!!.title)
-        assertEquals(SetupFix.HTTPS, https.fix)
-        assertFalse(https.warn)
-
-        // Once the certificate is installed or page filtering is enabled, the Setup row hides.
-        assertNull(homeSetupRow(privateDnsStrict = false, httpsAvailable = true, httpsOn = false, caInstalled = true))
-        assertNull(homeSetupRow(privateDnsStrict = false, httpsAvailable = true, httpsOn = true, caInstalled = false))
-        assertNull(homeSetupRow(privateDnsStrict = false, httpsAvailable = false, httpsOn = false, caInstalled = false))
+    fun homeListsDetailReflectsUpdatesAndFailures() {
+        val now = 1_800_000_000_000L
+        val h = 3_600_000L
+        val ok = ListMeta(rules = 10, updatedAt = now - h)
+        val failed = ListMeta(rules = 10, updatedAt = now - 9 * h, error = "HTTP 500")
+        fun line(vararg lists: Pair<String, ListMeta>) =
+            homeListsDetail(FilterMeta(lists = mapOf(*lists), lastRun = now - h), lists.map { it.first }, now)
+        assertEquals("Update failed", line("a" to failed, "b" to failed))
+        assertEquals("Updated 1 h ago", line("a" to ok, "b" to failed))
+        assertEquals("Checked 1 h ago", line("a" to ok.copy(updatedAt = now - 30 * h)))
+        assertEquals("Not updated yet", homeListsDetail(FilterMeta(), emptyList(), now))
     }
 
     @Test
@@ -180,18 +173,52 @@ class HomeLogicTest {
         assertFalse(logMatches(matchingApp, 0, false, false, domainReq.appUid, domainReq.query, emptySet()) { apps[it].orEmpty() })
         assertTrue(logMatches(matchingApp, 0, false, false, appReq.appUid, appReq.query, emptySet()) { apps[it].orEmpty() })
         assertFalse(logMatches(matchingDomain, 0, false, false, appReq.appUid, appReq.query, emptySet()) { apps[it].orEmpty() })
+
+        // Searching a page host finds third-party requests blocked on that page.
+        val pageTracker = LogItem(3, 0, "ads.cdn.example", 0, 10100, QueryAction.FILTERED, null, null, 0, page = "news.example")
+        assertTrue(logMatches(pageTracker, 0, false, false, null, "news.example", setOf(10100)) { apps[it].orEmpty() })
+        assertTrue(logMatches(pageTracker, 0, false, false, null, "NEWS", setOf(10100)) { apps[it].orEmpty() })
     }
 
     @Test
-    fun pageFilteringCertificateFoldingAndSavedFilename() {
-        assertTrue(certificateStepsFolded(installed = true, needsNew = false))
-        assertFalse(certificateStepsFolded(installed = false, needsNew = false))
-        assertFalse(certificateStepsFolded(installed = null, needsNew = false))
-        assertFalse(certificateStepsFolded(installed = true, needsNew = true))
+    fun pageFilteringCertificateSetupAndLiveStatus() {
+        assertEquals(CertStep.CHECKING, certStep(installed = null, needsNew = false, savedAs = null))
+        assertEquals(CertStep.CHECKING, certStep(installed = true, needsNew = null, savedAs = null))
+        assertEquals(CertStep.SAVE, certStep(installed = false, needsNew = false, savedAs = null))
+        assertEquals(CertStep.INSTALL, certStep(installed = false, needsNew = false, savedAs = "Aduster_CA.crt"))
+        assertEquals(CertStep.READY, certStep(installed = true, needsNew = false, savedAs = "Aduster_CA.crt"))
+        assertEquals(CertStep.REPLACE, certStep(installed = true, needsNew = true, savedAs = null))
 
         assertTrue(installStep(null).contains("Aduster_CA.crt"))
         assertTrue(installStep("").contains("Aduster_CA.crt"))
-        assertTrue(installStep("Aduster_CA (2).crt").contains("Aduster_CA (2).crt"))
+        assertEquals(
+            "Search Android Settings for \"CA certificate\", tap Install anyway, and select Aduster_CA (1).crt in Downloads.",
+            installStep("Aduster_CA (1).crt"),
+        )
+        assertEquals("Invalid entry on line 2", invalidLinesNote(listOf(2)))
+        assertEquals("Invalid entries on lines 2, 5", invalidLinesNote(listOf(2, 5)))
+        val fp = (0 until 32).joinToString(":") { "%02X".format(it) }
+        val lines = formatFingerprint(fp).lines()
+        assertEquals(4, lines.size)
+        assertTrue(lines.all { !it.startsWith(":") && !it.endsWith(":") && it.split(':').size == 8 })
+        assertEquals("AA:BB:CC", formatFingerprint("AA:BB:CC"))
+
+        val running = Stats.EMPTY.copy(running = true, httpsActive = true, httpsState = "on")
+        assertEquals("Unavailable", pageFilteringStatus(available = false, httpsOn = true, caInstalled = true, stats = running, paused = false))
+        assertEquals("Off", pageFilteringStatus(true, httpsOn = false, caInstalled = true, stats = running, paused = false))
+        assertEquals("Certificate required", pageFilteringStatus(true, true, caInstalled = false, stats = running, paused = false))
+        assertEquals("Certificate required", pageFilteringStatus(true, true, true, running.copy(httpsActive = false, httpsState = "ca_untrusted"), false))
+        assertEquals("Unavailable", pageFilteringStatus(true, true, true, running.copy(httpsActive = false, httpsState = "start_failed"), false))
+        assertEquals("No browser", pageFilteringStatus(true, true, true, running.copy(httpsActive = false, httpsState = "no_browser"), false))
+        assertEquals("Paused", pageFilteringStatus(true, true, true, running, paused = true))
+        assertEquals("On", pageFilteringStatus(true, true, true, running, false))
+        assertEquals("On", pageFilteringStatus(true, true, true, Stats.EMPTY, false))
+        // Broken page filtering surfaces even while paused.
+        val broken = Stats.EMPTY.copy(running = true, httpsActive = false, httpsState = "ca_key_unreadable")
+        assertEquals("Certificate required", pageFilteringStatus(true, true, true, broken, paused = true))
+        assertEquals("Unavailable", pageFilteringStatus(true, true, true, broken.copy(httpsState = "start_failed"), paused = true))
+        assertTrue(pageStatusFine("Unavailable", available = false))
+        assertFalse(pageStatusFine("Unavailable", available = true))
     }
 
     @Test
@@ -232,11 +259,14 @@ class HomeLogicTest {
             rows.map { it.browser.name to it.status },
         )
         assertEquals(listOf(true, false, false, true), rows.map { it.pageFiltered })
-        // Page filtering off (or no certificate yet): every browser gets DNS only right now; an
-        // excluded browser gets neither.
+        // Page filtering off (or no certificate yet): nothing is filtered in pages right now, and a
+        // Chromium browser still says it is supported; an excluded browser gets neither.
         val off = browserFilterRows(installed, pagesOn = false, excludedApps = setOf("org.mozilla.firefox"))
-        assertEquals(listOf("DNS only", "Excluded", "DNS only", "DNS only"), off.map { it.status })
+        assertEquals(listOf("Supported", "Excluded", "Supported", "DNS only"), off.map { it.status })
         assertEquals(listOf(false, false, false, false), off.map { it.pageFiltered })
+        val idle = browserFilterRows(installed.take(2), pagesOn = true, active = false)
+        assertEquals(listOf("Supported", "DNS only"), idle.map { it.status })
+        assertFalse(idle.first().pageFiltered)
         val excluded = browserFilterRows(installed, excludedApps = setOf("com.android.chrome"))
         assertEquals("Chrome" to "Excluded", excluded.first().let { it.browser.name to it.status })
         assertFalse(excluded.first().pageFiltered)
@@ -293,12 +323,80 @@ class HomeLogicTest {
             addAll(PAUSE_CHOICES.map { it.label })
             addAll(timeline.flatMap { listOf(it.first, it.second) })
             addAll(exits.flatMap { listOf(it.first, it.second) })
-            add(weekDescription(historySlots(emptyList(), DayStat(100, 10, 5), slots = 7)))
+            add(dayDescription(20_803L, isToday = true, DayStat(20_803L, 10, 5), selected = false))
             add(FIRST_RUN_TITLE)
-            add(statusDetail(Protection.ON, true, 0)!!)
-            add(statusDetail(Protection.ON, false, 0)!!)
-            add(statusDetail(Protection.OFF, false, 0)!!)
+            add(statusDetail(Protection.PAUSED, Long.MAX_VALUE)!!)
         }
         assertTrue(texts.none { midDot in it })
+    }
+
+    /** Past weekdays stay English to match "Today" even on a non-English phone locale. */
+    @Test
+    fun weekChartLabelsStayEnglishAcrossLocales() {
+        val prev = java.util.Locale.getDefault()
+        try {
+            java.util.Locale.setDefault(java.util.Locale.GERMANY)
+            // 2026-12-16 is a Wednesday (epoch day 20803).
+            val wed = java.time.LocalDate.of(2026, 12, 16).toEpochDay()
+            assertEquals("Today", app.aduster.ui.home.weekDayLabel(wed, isToday = true, narrow = false))
+            assertEquals("Tue", app.aduster.ui.home.weekDayLabel(wed - 1, isToday = false, narrow = false))
+            assertEquals("Mon", app.aduster.ui.home.weekDayLabel(wed - 2, isToday = false, narrow = false))
+            assertEquals("T", app.aduster.ui.home.weekDayLabel(wed - 1, isToday = false, narrow = true))
+            assertEquals("Requests blocked today", app.aduster.ui.home.blockedDayCaption(6, 6, wed))
+            assertEquals("Requests blocked on Tuesday", app.aduster.ui.home.blockedDayCaption(5, 6, wed))
+        } finally {
+            java.util.Locale.setDefault(prev)
+        }
+    }
+
+    /** Clearing the Log while scrolled down re-pins at top with seq 0 so new entries never show a stale "N new" bar. */
+    @Test
+    fun clearingLogWhileScrolledDownResetsPinAndSeenSeq() {
+        val scrolled = app.aduster.ui.log.LogScrollPin(pinnedTop = false, seenSeq = 5000L)
+        // Before the first read completes, empty entries do not disturb restored scroll state.
+        assertEquals(scrolled, app.aduster.ui.log.logPinAfterUpdate(scrolled, entriesEmpty = true, logRead = false, topSeq = 0L))
+        // Once read, an empty log (cleared) resets pin to top and seenSeq to 0.
+        val cleared = app.aduster.ui.log.logPinAfterUpdate(scrolled, entriesEmpty = true, logRead = true, topSeq = 0L)
+        assertEquals(app.aduster.ui.log.LogScrollPin(pinnedTop = true, seenSeq = 0L), cleared)
+        // New entries after clear advance seenSeq while pinnedTop stays true.
+        val afterNew = app.aduster.ui.log.logPinAfterUpdate(cleared, entriesEmpty = false, logRead = true, topSeq = 5003L)
+        assertEquals(app.aduster.ui.log.LogScrollPin(pinnedTop = true, seenSeq = 5003L), afterNew)
+        // A rewound log clamps seenSeq downward.
+        val rewound = app.aduster.ui.log.logPinAfterUpdate(scrolled, entriesEmpty = false, logRead = true, topSeq = 100L)
+        assertEquals(app.aduster.ui.log.LogScrollPin(pinnedTop = false, seenSeq = 100L), rewound)
+
+        // A leading restart marker (negative sequence) must not reset topSeqOf below real query entries.
+        val withRestart = listOf(
+            app.aduster.ui.log.LogLine.Marker(LogItem(-999L, 2_000L, "", 0, -1, QueryAction.RESTARTED, null, null, 0)),
+            app.aduster.ui.log.LogLine.Day(20_000L, "d20000"),
+            app.aduster.ui.log.LogLine.Query(listOf(LogItem(42L, 1_000L, "a.example", 1, 10, QueryAction.UPSTREAM, null, null, 0))),
+        )
+        assertEquals(42L, app.aduster.ui.log.topSeqOf(withRestart))
+    }
+
+    /** Short DNS labels disclose invalid custom fallbacks and keep AdGuard's unfiltered qualifier. */
+    @Test
+    fun shortDnsLabelsDiscloseFallbackAndUnfilteredQualifier() {
+        assertEquals("Network default", app.aduster.core.Upstreams.shortLabel("custom", "bad host"))
+        assertTrue(app.aduster.core.Upstreams.customInvalid("custom", "bad host"))
+        assertEquals("https://dns.example/q", app.aduster.core.Upstreams.shortLabel("custom", "https://dns.example/q"))
+        assertEquals("Quad9", app.aduster.core.Upstreams.shortLabel("quad9-doh", ""))
+        assertEquals("AdGuard DNS", app.aduster.core.Upstreams.shortLabel("adguard-doh", ""))
+        assertTrue(app.aduster.core.Upstreams.sheetDetail(app.aduster.core.Upstreams.byId("adguard-doh")).contains("unfiltered"))
+    }
+
+    /** Diagnostics shows placeholders before the first poll, a dash when stopped, and readable retreat names. */
+    @Test
+    fun diagnosticsPlaceholdersAndBannerDetails() {
+        val ds = app.aduster.ui.settings.DiagnosticsStates
+        assertEquals("…", ds.uptimeText(loaded = false, running = false, seconds = 0))
+        assertEquals("–", ds.uptimeText(loaded = true, running = false, seconds = 0))
+        assertEquals("5 min", ds.uptimeText(loaded = true, running = true, seconds = 300))
+        assertEquals("…", ds.countText(loaded = false, value = 0))
+        assertEquals("1,200", ds.countText(loaded = true, value = 1200))
+        assertEquals("6 min on Wi-Fi", diagnosticsBannerDetail(true, "6 min", "Wi-Fi"))
+        assertEquals("Wi-Fi", diagnosticsBannerDetail(false, "–", "Wi-Fi"))
+        assertEquals("Temporarily disabled filters", RETREATS_HEADING)
+        assertEquals("Element hiding", retreatName("inline"))
     }
 }

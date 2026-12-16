@@ -62,7 +62,7 @@ can be left out in Settings › Excluded apps.
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset=".github/media/log-dark.png">
-    <img src=".github/media/log-light.png" alt="Aduster's Log showing one app's lookups while a news site loads in Firefox: tracker domains such as analytics.id5-tech.io and cdn.prod.euid.eu marked Blocked, each with the list that blocked it." width="360">
+    <img src=".github/media/log-light.png" alt="Aduster's Log while a news site loads in a browser: tracker requests such as feast-events.guardianapis.com, sourcepoint.theguardian.com and ophan.theguardian.com marked Blocked in a page, alongside Allowed requests." width="360">
   </picture>
 </p>
 

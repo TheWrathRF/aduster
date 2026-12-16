@@ -22,6 +22,7 @@ class CoreClient(private val app: Context) {
 
     private val connection = object : ServiceConnection {
         override fun onServiceConnected(name: ComponentName, service: IBinder) {
+            if (!bound) return
             _core.value = ICore.Stub.asInterface(service)
         }
 

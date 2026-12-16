@@ -102,4 +102,13 @@ class LifecycleNoticesTest {
         assertEquals(false, privateDnsStrictOf(monitoredStrict(hasNetwork = false, linkStrict = true)) { false })
         assertEquals(true, privateDnsStrictOf(monitoredStrict(hasNetwork = true, linkStrict = true)) { false })
     }
+
+    /** Repeated boots without VPN consent do not duplicate the same failure stop in the timeline. */
+    @Test
+    fun bootStopDoesNotDuplicateSameFailure() {
+        assertEquals(true, shouldRecordBootStop(null))
+        assertEquals(true, shouldRecordBootStop(Timeline.Entry(1L, Timeline.STARTED, "at boot", "")))
+        assertEquals(true, shouldRecordBootStop(Timeline.Entry(1L, Timeline.STOPPED, "turned off", "user")))
+        assertEquals(false, shouldRecordBootStop(Timeline.Entry(1L, Timeline.STOPPED, "the VPN permission is missing", "failure")))
+    }
 }

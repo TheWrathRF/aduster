@@ -352,4 +352,40 @@ class ListDownloadLimitsTest {
         assertFalse("/a4.txt" in asked)
         assertEquals("each part once", 1, asked.count { it == "/a1.txt" })
     }
+
+    /**
+     * When a kept part pushes the remaining budget below zero after a new sibling downloaded, the
+     * walk still visits deeper already-stored parts so the final trim drops the new part and keeps
+     * the stored deeper ones that fit within the budget.
+     */
+    @Test
+    fun keptPartsOverBudgetStillVisitStoredDeeperParts() {
+        val dir = File(tmp, "deep.inc").apply { mkdirs() }
+        val p0 = "!#include deep.txt\n" + "||p0.example^\n".repeat(400)
+        val deep = "||deep.example^\n".repeat(50)
+        val p1 = "||p1.example^\n".repeat(200)
+        File(dir, "p0.txt").writeText(p0)
+        File(dir, "deep.txt").writeText(deep)
+        // p0 fails (not served), p1 is new and served, deep is already stored.
+        pages["/p1.txt"] = p1
+        val cap = p0.length + deep.length + 100L
+        assertTrue("p0 + p1 must exceed cap", p0.length + p1.length > cap)
+        val raw = File(tmp, "deep.txt").apply { writeText("! Title: d\n!#include p0.txt\n!#include p1.txt\n") }
+        val inc = runBlocking {
+            FilterUpdater.fetchParts(
+                FilterUpdater.scanFile(raw).includes,
+                dir,
+                "$base/deep.txt",
+                mapOf("p0.txt" to PartMeta(), "deep.txt" to PartMeta()),
+                FilterUpdater.Limits(),
+                System.currentTimeMillis(),
+                includeBytes = cap,
+            )
+        }
+        assertTrue("p0 and deep stay: ${inc.parts.keys}", "p0.txt" in inc.parts && "deep.txt" in inc.parts)
+        assertFalse("new p1 goes: ${inc.parts.keys}", "p1.txt" in inc.parts)
+        assertTrue("deep.txt stays on disk", File(dir, "deep.txt").exists())
+        val stored = dir.listFiles()!!.filter { !it.name.contains(".part") }.sumOf { it.length() }
+        assertTrue("stored $stored <= cap $cap", stored <= cap)
+    }
 }

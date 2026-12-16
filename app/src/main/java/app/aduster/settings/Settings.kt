@@ -18,9 +18,9 @@ import java.io.OutputStream
 
 @Serializable
 enum class BlockMode(val wire: String, val label: String, val detail: String) {
-    @SerialName("null_ip") NULL_IP("null_ip", "Null IP", "Answers 0.0.0.0, so apps stop at once"),
-    @SerialName("nxdomain") NXDOMAIN("nx_domain", "NXDOMAIN", "The name does not exist"),
-    @SerialName("refused") REFUSED("refused", "Refused", "Answers that the lookup is refused"),
+    @SerialName("null_ip") NULL_IP("null_ip", "Null IP", "Returns 0.0.0.0 or ::"),
+    @SerialName("nxdomain") NXDOMAIN("nx_domain", "NXDOMAIN", "Says the domain does not exist"),
+    @SerialName("refused") REFUSED("refused", "Refused", "Refuses the lookup"),
 }
 
 /**
@@ -36,15 +36,15 @@ enum class DeviceProfile(val label: String) {
 
     /** [allowlist]: Off turns the list into allow rules (Xiaomi), instead of leaving it unused. */
     fun detail(allowlist: Boolean): String = when (this) {
-        SAFE -> "Blocks ads and telemetry; keeps push, themes and cloud sync"
-        FULL -> "Blocks the whole list, push and cloud services included"
-        OFF -> if (allowlist) "The maker's domains are never blocked, whatever the other lists say" else "Not used"
+        SAFE -> "Blocks ads and telemetry while keeping notifications, themes, and cloud sync"
+        FULL -> "May interrupt notifications and cloud services"
+        OFF -> if (allowlist) "Allows domains on this list, even if another list blocks them" else "Not used"
     }
 }
 
 @Serializable
 enum class ThemeMode(val label: String) {
-    @SerialName("black") BLACK("Black"),
+    @SerialName("black") DARK("Dark"),
     @SerialName("light") LIGHT("Light"),
     @SerialName("system") SYSTEM("Follow system"),
 }
@@ -92,7 +92,7 @@ data class Settings(
     val httpsFiltering: Boolean = false,
     /** One host per line; these sites are tunnelled without decryption. */
     val httpsExclusions: String = "",
-    val theme: ThemeMode = ThemeMode.BLACK,
+    val theme: ThemeMode = ThemeMode.DARK,
 ) {
     fun isPaused(now: Long = System.currentTimeMillis()) = pausedUntil > now
 }
@@ -119,7 +119,7 @@ fun Settings.coreKey(): Settings = copy(
     updateIntervalHours = 24,
     updateWifiOnly = true,
     updateWhileCharging = false,
-    theme = ThemeMode.BLACK,
+    theme = ThemeMode.DARK,
 )
 
 /** The stored names of the fields [coreKey] blanks. */

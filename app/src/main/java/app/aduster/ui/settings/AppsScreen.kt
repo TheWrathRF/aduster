@@ -1,5 +1,9 @@
 package app.aduster.ui.settings
 
+import androidx.activity.compose.LocalActivity
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Spacer
@@ -8,8 +12,11 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.material3.Text
+import androidx.compose.foundation.selection.toggleable
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.material3.Icon
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -20,9 +27,15 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.Saver
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LifecycleEventEffect
@@ -31,13 +44,15 @@ import app.aduster.ui.BackBar
 import app.aduster.ui.InstalledApp
 import app.aduster.ui.MainViewModel
 import app.aduster.ui.common.AppIcon
-import app.aduster.ui.common.Group
+import app.aduster.ui.common.AppRowText
 import app.aduster.ui.common.Gutter
-import app.aduster.ui.common.groupItems
 import app.aduster.ui.common.InputField
+import app.aduster.ui.common.InputKind
+import app.aduster.ui.common.ScreenNote
 import app.aduster.ui.common.ToggleRow
+import app.aduster.ui.common.groupItems
+import app.aduster.ui.theme.AdIcons
 import app.aduster.ui.theme.LocalPalette
-import app.aduster.ui.theme.Type
 
 @Composable
 fun AppsScreen(vm: MainViewModel, onBack: () -> Unit) {
@@ -74,7 +89,10 @@ fun AppsScreen(vm: MainViewModel, onBack: () -> Unit) {
         // the write failed: the next change or leaving the screen writes it again.
         saved = want
         val write = vm.update { it.copy(excludedApps = want) }
-        scope.launch { saved = exclusionsSavedAfter(saved, want, before, write.await()) }
+        scope.launch {
+            val written = write.await()
+            saved = exclusionsSavedAfter(saved, want, before, written)
+        }
     }
     LaunchedEffect(excluded) {
         if (excluded == null) return@LaunchedEffect
@@ -83,7 +101,7 @@ fun AppsScreen(vm: MainViewModel, onBack: () -> Unit) {
     }
     val latestFlush by rememberUpdatedState(::flush)
     // Not on a rotation: the set is kept across it, and each save rebuilds the VPN for every app.
-    val activity = androidx.activity.compose.LocalActivity.current
+    val activity = LocalActivity.current
     DisposableEffect(Unit) {
         onDispose {
             if (activity?.isChangingConfigurations != true) latestFlush()
@@ -104,31 +122,36 @@ fun AppsScreen(vm: MainViewModel, onBack: () -> Unit) {
 
     // Above the keyboard while searching: the last results stay reachable.
     Column(Modifier.fillMaxSize().imePadding()) {
-        BackBar("Excluded apps", onBack)
-        Text(
-            "Excluded apps skip Aduster completely.",
-            style = Type.small,
-            color = p.muted,
-            modifier = Modifier.padding(horizontal = Gutter, vertical = 8.dp),
-        )
-        InputField(query, { query = it }, "Search apps", Modifier.fillMaxWidth().padding(horizontal = Gutter), icon = app.aduster.ui.theme.AdIcons.Search)
-        Spacer(Modifier.height(12.dp))
-        Group { row { ToggleRow("Show background apps", checked = showBackground) { showBackground = it } } }
-        Spacer(Modifier.height(12.dp))
+        BackBar("Excluded apps", onBack) {
+            Box(
+                Modifier
+                    .size(48.dp)
+                    .clip(CircleShape)
+                    .then(if (showBackground) Modifier.background(p.surfaceHigh).border(1.dp, p.edge, CircleShape) else Modifier)
+                    .toggleable(value = showBackground, role = Role.Switch) { showBackground = it }
+                    .semantics { contentDescription = "Show background apps" },
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(AdIcons.Tune, null, tint = if (showBackground) p.accent else p.muted, modifier = Modifier.size(20.dp))
+            }
+        }
+        ScreenNote("Selected apps bypass protection")
+        InputField(query, { query = it }, "Search apps", Modifier.fillMaxWidth().padding(horizontal = Gutter), icon = AdIcons.Search, kind = InputKind.SEARCH)
+        Spacer(Modifier.height(14.dp))
         if (apps == null) {
-            Text("Loading apps…", style = Type.small, color = p.muted, modifier = Modifier.padding(horizontal = Gutter + 16.dp))
+            ScreenNote("Loading apps…")
+        } else if (shown.isEmpty()) {
+            ScreenNote(if (query.isNotBlank()) "No matching apps" else "No apps found")
         }
         LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = 32.dp)) {
-            groupItems(shown, key = { it.pkg }) { a ->
-                val isExcluded = a.pkg in current
+            groupItems(shown, key = { it.pkg }, dividerStart = AppRowText) { a ->
+                val isExcluded = uidExcluded(a, current, apps.orEmpty())
                 val toggle = { v: Boolean ->
                     val e = excluded
-                    if (e != null) excluded = if (v) e + a.pkg else e - a.pkg
+                    if (e != null) excluded = withSharedUid(e, a, v, apps.orEmpty())
                 }
                 val icon = remember(iconVersion, a.pkg) { vm.appIcon(a.pkg) }
-                // An app without a network of its own: excluding it would change nothing (its
-                // note names the app to exclude instead); one excluded anyway can be switched back.
-                ToggleRow(a.label, a.note ?: a.pkg, checked = isExcluded, enabled = a.network || isExcluded, leading = { AppIcon(icon) }, onChange = toggle)
+                ToggleRow(a.label, a.note, checked = isExcluded, enabled = a.network || isExcluded, leading = { AppIcon(icon) }, onChange = toggle)
             }
         }
     }
@@ -149,13 +172,27 @@ internal fun exclusionsToSave(edited: Set<String>?, saved: Set<String>?): Set<St
 internal fun exclusionsSavedAfter(now: Set<String>?, want: Set<String>, before: Set<String>?, written: Boolean): Set<String>? =
     if (now != want) now else if (written) want else before
 
+/**
+ * [excluded] with [app] switched [on], together with every listed package of its UID: Android
+ * excludes an app from a VPN by its UID, so the packages that share one go together (as the Log's
+ * Exclude does), and the screen shows them all as they are.
+ */
+internal fun withSharedUid(excluded: Set<String>, app: InstalledApp, on: Boolean, apps: List<InstalledApp>): Set<String> {
+    val same = apps.filter { it.uid == app.uid }.map { it.pkg }.toSet() + app.pkg
+    return if (on) excluded + same else excluded - same
+}
+
+/** [app] is excluded: it, or a package sharing its UID (Android excludes the whole UID). */
+internal fun uidExcluded(app: InstalledApp, excluded: Set<String>, apps: List<InstalledApp>): Boolean =
+    app.pkg in excluded || apps.any { it.uid == app.uid && it.pkg in excluded }
+
 /** A set of package names in the saved state, as a list (null: not read yet, nothing saved). */
-private val NullableSetSaver = androidx.compose.runtime.saveable.Saver<Set<String>?, ArrayList<String>>(
+private val NullableSetSaver = Saver<Set<String>?, ArrayList<String>>(
     save = { it?.let { s -> ArrayList(s) } },
     restore = { it.toSet() },
 )
 
-private val SetSaver = androidx.compose.runtime.saveable.Saver<Set<String>, ArrayList<String>>(
+private val SetSaver = Saver<Set<String>, ArrayList<String>>(
     save = { ArrayList(it) },
     restore = { it.toSet() },
 )

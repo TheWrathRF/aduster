@@ -71,8 +71,8 @@ object Notifications {
         PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
     )
 
-    /** Silver-blue, the app's accent and its colour for "active" (fixed, not the wallpaper's). */
-    private const val ACCENT = 0xFFC2C6D6.toInt()
+    /** Signal Teal, the app's accent and its colour for "active" (fixed, not the wallpaper's). */
+    private const val ACCENT = 0xFF5ED4C7.toInt()
 
     /**
      * The protection card. [pausedUntil]: 0 = filtering, [Long.MAX_VALUE] = paused until Resume,

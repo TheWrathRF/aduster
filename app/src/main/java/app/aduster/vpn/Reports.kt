@@ -104,19 +104,42 @@ object Reports {
             md.digest().joinToString("") { "%02x".format(it) }
         }.getOrDefault("")
 
+    /** What Delete saved reports did: a failure is never shown as "no reports" (the files would still be there). */
+    sealed interface DeleteResult {
+        data class Deleted(val count: Int) : DeleteResult
+        data object Empty : DeleteResult
+        data object Failed : DeleteResult
+    }
+
     /**
-     * Deletes the reports this install saved (they name hosts that were visited); returns how
-     * many. Android shows an app only its own files in Downloads, so those of an earlier install
-     * (before an uninstall) are out of reach: [deletedText] says so.
+     * [delete]'s count as a result: anything it throws, a negative count, or nothing deleted while
+     * [remaining] still finds reports, is a failure (the files would still name visited hosts).
      */
-    fun deleteAll(ctx: Context): Int =
+    internal fun deleteResultOf(remaining: () -> Int = { 0 }, delete: () -> Int): DeleteResult =
         runCatching {
+            val n = delete()
+            when {
+                n > 0 -> DeleteResult.Deleted(n)
+                n < 0 || remaining() > 0 -> DeleteResult.Failed
+                else -> DeleteResult.Empty
+            }
+        }.getOrDefault(DeleteResult.Failed)
+
+    /**
+     * Deletes the reports this install saved (they name hosts that were visited). Android shows
+     * an app only its own files in Downloads, so those of an earlier install (before an
+     * uninstall) are out of reach: [deletedText] says so.
+     */
+    fun deleteAll(ctx: Context): DeleteResult = deleteResultOf(
+        delete = {
             ctx.contentResolver.delete(
                 MediaStore.Downloads.EXTERNAL_CONTENT_URI,
                 "${MediaStore.Downloads.DISPLAY_NAME} LIKE ? ESCAPE '\\'",
                 arrayOf(likeLiteral("Aduster_report_") + "%.json"),
             )
-        }.getOrDefault(0)
+        },
+        remaining = { saved(ctx).size },
+    )
 
     /** Of the saved reports' [names], those beyond the newest [keep] (the name holds the time). */
     internal fun beyondNewest(names: List<String>, keep: Int = KEEP, justSaved: String? = null): List<String> {
@@ -188,6 +211,9 @@ object Reports {
     internal fun likeLiteral(s: String): String = s.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
     /** What Delete saved reports did, in words. */
-    fun deletedText(n: Int): String =
-        if (n > 0) "Deleted $n report${if (n == 1) "" else "s"}" else "No reports from this install; an earlier install's stay in Downloads"
+    fun deletedText(r: DeleteResult): String = when (r) {
+        is DeleteResult.Deleted -> "Deleted ${r.count} report${if (r.count == 1) "" else "s"}"
+        DeleteResult.Empty -> "No reports from this install. Older copies may remain in Downloads."
+        DeleteResult.Failed -> "Could not delete reports. Check Downloads."
+    }
 }
