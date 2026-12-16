@@ -1,148 +1,97 @@
-# Aduster
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset=".github/media/logo-dark.svg">
+    <img src=".github/media/logo-light.svg" alt="Aduster" width="72" height="72">
+  </picture>
+</p>
 
-Aduster is a free ad and tracker blocker for Android. It blocks ad and tracker domains in every
-app, and in Chromium browsers it also cleans up the pages themselves. Everything runs on the
-phone: no account, no root, no Aduster server.
+<h1 align="center">Aduster</h1>
 
-Download the APK from the [latest release](https://github.com/TheWrathRF/aduster/releases/latest),
-or add Aduster to
-[Obtainium](https://apps.obtainium.imranr.dev/redirect?r=obtainium://app/%7B%22id%22%3A%22app.aduster%22%2C%22url%22%3A%22https%3A%2F%2Fgithub.com%2FTheWrathRF%2Faduster%22%2C%22author%22%3A%22TheWrathRF%22%2C%22name%22%3A%22Aduster%22%7D)
-to get each new version. Earlier versions are on the [releases](https://github.com/TheWrathRF/aduster/releases) page.
-Android 13 or later, on a 64-bit ARM phone.
+<p align="center">
+  Free ad and tracker blocker for Android.<br>
+  DNS filtering for every app, plus in-page filtering for Chromium browsers.<br>
+  Runs on your phone: no root, no account, no Aduster server.
+</p>
 
-[![CI status](https://github.com/TheWrathRF/aduster/actions/workflows/ci.yml/badge.svg)](https://github.com/TheWrathRF/aduster/actions/workflows/ci.yml)
+<p align="center">
+  <a href="https://github.com/TheWrathRF/aduster/releases/latest"><strong>Download APK</strong></a>
+  &nbsp;&nbsp;|&nbsp;&nbsp;
+  <a href="https://apps.obtainium.imranr.dev/redirect?r=obtainium://app/%7B%22id%22%3A%22app.aduster%22%2C%22url%22%3A%22https%3A%2F%2Fgithub.com%2FTheWrathRF%2Faduster%22%2C%22author%22%3A%22TheWrathRF%22%2C%22name%22%3A%22Aduster%22%7D">Obtainium</a>
+  &nbsp;&nbsp;|&nbsp;&nbsp;
+  <a href="https://github.com/TheWrathRF/aduster/releases">All releases</a>
+</p>
+
+<p align="center">
+  <a href="https://github.com/TheWrathRF/aduster/actions/workflows/ci.yml">
+    <img src="https://github.com/TheWrathRF/aduster/actions/workflows/ci.yml/badge.svg" alt="CI status">
+  </a>
+</p>
+
+<p align="center"><sub>Android 13 or later, 64-bit ARM</sub></p>
+
+<br>
 
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset=".github/media/page-dark.png">
-    <img src=".github/media/page-light.png" alt="The same recipe page in a browser twice. Left, with DNS filtering only: a consent window covers the page and an empty ad strip, outlined in red, sits at the bottom. Right, with Aduster's page filtering: the recipe, its photo and its title, with nothing in the way." width="600">
+    <img src=".github/media/page-light.png" alt="techradar.com loaded twice on the same phone. Left, with DNS filtering only: an anti-adblock wall covers the page asking to allow ads. Right, with Aduster page filtering on: the wall and ad slots are gone and the articles load cleanly." width="620">
   </picture>
 </p>
 
-The same recipe page, loaded on the same phone. On the left, with DNS filtering only: the ad
-servers are blocked, but the page still shows its consent window and an empty ad strip. On the
-right, with Aduster's page filtering on.
+<p align="center">
+  Anti-adblock walls: DNS filtering alone triggers a wall asking to allow ads. Aduster bypasses it and removes the ad strips.
+</p>
 
-## How it differs
+<br>
 
-| | Blocks in every app | Cleans up pages |
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset=".github/media/slots-dark.png">
+    <img src=".github/media/slots-light.png" alt="The same page loaded twice on one phone. Left, with DNS filtering only: a cookie consent window covers the article and a leftover empty ad strip, outlined in red, sits at the bottom. Right, with Aduster page filtering on: the consent prompt and empty ad box are gone." width="620">
+  </picture>
+</p>
+
+<p align="center">
+  Cookie notices and empty ad boxes: DNS filtering blocks the ad servers, but leaves consent popups and empty ad strips (outlined in red). Aduster hides both before the page paints.
+</p>
+
+## What it does
+
+| Layer | What Aduster handles |
+|---|---|
+| Every app (DNS) | Blocks ad and tracker domains with `0.0.0.0` / `::`, catches CNAME-cloaked trackers, supports plain DNS, DoH and DoT, stops apps from bypassing the filter with their own DNS, and offers an IPv4-only answer mode. |
+| Chromium browsers (Pages) | Filters subresources with AdGuard and uBlock Origin lists, bypasses anti-adblock walls, dismisses cookie banners, and hides empty ad boxes before first paint. Learned fixes are remembered per site and back off automatically if a fix misbehaves. Also covers Custom Tabs opened inside other apps. |
+| Left untouched | Banking, payment, sign-in, government and CAPTCHA sites, local network devices, Firefox, and any app or site you exclude. Sites with bad certificates show the browser's own warning. |
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset=".github/media/home-dark.png">
+    <img src=".github/media/home-light.png" alt="Aduster Home screen showing Protected status, the animated robot mascot, daily blocked request count, 7-day chart, and shortcuts to Filter lists, DNS server, and Excluded apps." width="300">
+  </picture>
+</p>
+
+## How it compares
+
+| | Every app | Cleans up web pages |
 |---|---|---|
 | Aduster | Yes | In Chromium browsers |
 | DNS blockers | Yes | No |
 | Browser blockers | No | In one browser |
 
-DNS blockers are apps such as RethinkDNS and personalDNSfilter, or a blocking DNS server set in
-Android's Private DNS. Browser blockers are uBlock Origin in Firefox and Brave's own blocking.
-From each project's own pages, November 2026.
-
-## What it blocks
-
-| Blocked | Left alone |
-|---|---|
-| Ad and tracker servers, in every app | Banking and payment sites |
-| Trackers hidden behind a site's own domain | Sign-in, government and CAPTCHA pages |
-| Ads and cookie notices inside web pages | Devices on your local network |
-| Apps that try to bypass the filter with their own DNS | Apps and sites you choose to exclude |
-
-To see it for yourself, open a public ad block test such as
-[adblock.turtlecute.org](https://adblock.turtlecute.org/) on your phone with Aduster on.
-
-## Every app
-
-Every app's DNS lookups go through Aduster's DNS engine on the phone. A domain on a blocklist
-gets `0.0.0.0` (or `::`) as its answer at once, so the app never connects to it; the rest go to
-the DNS server you choose, over plain DNS, DNS over HTTPS or DNS over TLS. Trackers hidden behind
-a site's own domain (CNAME cloaking) are caught too, and with Block DNS bypass on, apps cannot
-get around the filter with their own encrypted DNS.
-
-The Log shows each lookup and each request blocked in a page as it happens, with the app that
-made it. Tap a row there to allow or block that domain. Apps that should not be filtered at all
-can be left out in Settings › Excluded apps.
-
-<p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset=".github/media/log-dark.png">
-    <img src=".github/media/log-light.png" alt="Aduster's Log while a news site loads in a browser: tracker requests such as feast-events.guardianapis.com, sourcepoint.theguardian.com and ophan.theguardian.com marked Blocked in a page, alongside Allowed requests." width="360">
-  </picture>
-</p>
-
-## In the browser
-
-With Aduster's certificate installed, Chromium browsers have their pages filtered as well, and
-so do links that other apps open inside them (Custom Tabs). Requests on AdGuard's and uBlock
-Origin's lists are blocked, cookie notices are dismissed, and empty ad boxes are hidden before
-the page paints. What a page needed hidden is remembered for that site, so the next visit is
-clean from the start, and on a site where a fix misbehaves, Aduster backs off by itself.
-
-Banks, payments, sign-in, government and CAPTCHA pages, local addresses and Firefox are never
-decrypted. A site with a bad certificate shows the browser's own warning.
-
-## How it works
-
-Aduster uses Android's VPN for DNS only: Android sends lookups to an address inside the tunnel,
-and nothing else is routed into it, so apps' own traffic goes straight to the network as before.
-For web pages, it also sets a proxy on the phone (`127.0.0.1`). Browsers that trust Aduster's
-certificate are filtered there, with every site's certificate checked against the Chrome Root
-Store; anything else that reaches the proxy is passed on untouched, and a browser that rejects
-the certificate keeps DNS filtering only.
-
-## Source and trust
-
-The source of the app is published here so anyone can read how traffic is routed and filtered,
-but it is not open source: see [`LICENSE`](LICENSE). The release APKs are free to install and
-use. The lists and libraries Aduster uses keep their own licences, listed in
-[`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md) and in the app under Settings › About ›
-Open-source licences.
-
-This repository holds the app (Kotlin and Jetpack Compose), the DNS engine, the rule matcher and
-the bridge between them (Rust, in `core/crates/`). The page engine, which filters pages in
-browsers, is private; it is Rust as well and runs inside the app. Here `core/crates/proxy` is a
-stub with the same API, so a build of this repository alone is a complete DNS blocker without
-page filtering. The release APK is built from this repository plus the private engine.
-
-There is no Aduster server. Besides the sites you visit, the phone contacts only the filter list
-hosts and the DNS server you picked. The certificate for page filtering is made on your phone
-when you set it up, and its private key never leaves the app.
-
-## Measured overhead
-
-Measured on one test phone in October 2026, loading the same eight web pages without and with
-Aduster; other phones, versions and lists will differ.
-
-| Measured | Without Aduster | With Aduster |
-|---|---|---|
-| Browser CPU time loading the pages | 128.8 s | 53.6 s |
-| Browser CPU time in the background | 4.9 s | 0.9 s |
-
-With filtering always on, Aduster's share of the phone's battery use was 0.36%, and it used
-0.2 s of CPU time per five idle minutes. It sets no wake-up alarms and holds no wakelocks, so it
-never wakes a sleeping phone; list updates run as one daily system job.
+DNS blockers include apps such as RethinkDNS and personalDNSfilter, or Android's Private DNS setting. Browser blockers include uBlock Origin in Firefox and Brave's built-in blocking. You can test Aduster on your own phone with [adblock.turtlecute.org](https://adblock.turtlecute.org/).
 
 ## Install
 
-1. Download the APK from the [latest release](https://github.com/TheWrathRF/aduster/releases/latest)
-   and open it on the phone. Allow installing from your browser or file manager when asked. If
-   Play Protect warns about an app that is not from the Play Store, choose Install anyway.
-2. Open Aduster and tap Turn on. Android asks to allow a VPN connection: Aduster uses Android's
-   VPN to filter lookups on the phone; it is not a VPN to a server.
-3. For page filtering, open Settings › Page filtering and follow its three steps: save the
-   certificate, install it in Android's settings, turn it on.
+1. Download the APK from the [latest release](https://github.com/TheWrathRF/aduster/releases/latest) and install it (allow installs from your browser or file manager if asked; choose Install anyway if Play Protect warns about an app outside the Play Store).
+2. Open Aduster, tap Turn on, and accept Android's local VPN prompt.
+3. For browser page filtering, open Settings › Page filtering and follow its three steps: save the certificate, install it in Android Settings, and enable page filtering.
 
-Two Android settings get in the way. If Private DNS (search Android's Settings for "Private
-DNS") is set to a provider's hostname, Android sends its lookups around Aduster: set it to
-Automatic or Off. And leave Block connections without VPN off for Aduster: since its tunnel
-carries only DNS, that setting would cut every app off from everything but DNS. Aduster's Home
-screen warns about both.
-
-To have filtering start with the phone, search Android's Settings for "VPN", tap the gear next
-to Aduster and turn on Always-on VPN. Aduster has no update check of its own; Obtainium (linked
-at the top) can watch this repository's releases for you.
+Two Android settings can get in the way: set Private DNS to Automatic or Off, and leave Block connections without VPN off for Aduster (its tunnel carries DNS only). Home warns if either is on. To start on boot, enable Always-on VPN for Aduster in Android Settings › VPN. Aduster has no built-in updater; use Obtainium (linked above) to track releases.
 
 <details>
-<summary>Check the download</summary>
+<summary>Verify the download</summary>
 
-Compare the APK's SHA-256 with the `.sha256` file next to it on the release page, using the
-file name you downloaded:
+Compare the APK's SHA-256 hash against the `.sha256` file on the release page:
 
 ```sh
 sha256sum aduster-X.Y.Z.apk                  # Linux
@@ -155,39 +104,103 @@ certutil -hashfile aduster-X.Y.Z.apk SHA256  # Windows
 <details>
 <summary>Uninstall</summary>
 
-Uninstall the app as usual. The certificate stays in Android until you remove it: search
-Settings for "User credentials", tap the Aduster certificate and Remove. Without the app it is
-harmless (its private key was inside the app and is gone), but there is no reason to keep it.
+Uninstall the app normally. If you enabled page filtering, remove its certificate in Android Settings › User credentials › Aduster › Remove (its private key was inside the app and is already gone).
 
 </details>
 
-## Known limitations
+## Privacy and architecture
 
-- Firefox has its ads and trackers blocked by DNS, but its pages are not filtered: page
-  filtering is for Chromium browsers, by design.
-- Page filtering is tested in Google's browser and in Brave. Edge, Samsung Internet, Opera,
-  Vivaldi and other Chromium browsers are expected to work but are not tested; a browser that
-  refuses the certificate falls back to DNS filtering by itself.
-- IPv6 works on dual-stack networks. IPv6-only networks (NAT64, 464XLAT) are handled in code
-  and tests but not yet verified on a real network.
-- DNS answers larger than the size a client asked for are passed on whole instead of being
-  truncated, and a client that retries such a lookup over TCP has its connection reset. Ordinary
-  lookups are far below the limit.
-- Android runs one VPN app at a time, so Aduster cannot run alongside another VPN.
-- Over plain HTTP (not HTTPS), a public page can still reach a device on your local network,
-  such as your router's admin page, by showing it in a frame. Aduster cannot tell such a frame
-  from a link you clicked, and blocking both would break links to your router from other pages.
+- Android's VPN carries DNS lookups only; all other app traffic goes straight to the network. Browser page filtering runs through a local proxy (`127.0.0.1`) only for browsers that trust Aduster's certificate.
+- Every upstream certificate is verified against the Chrome Root Store and Certificate Transparency logs. Aduster generates its page-filtering certificate on your device, and the private key never leaves the app.
+- There is no Aduster server. Beyond the sites you visit, the phone contacts only your chosen DNS server and the filter-list hosts.
+- This repository holds the Android app (Kotlin, Jetpack Compose), DNS engine, rule matcher, and native bridge (Rust in `core/crates/`). The page-filtering engine is private Rust code included in release APKs; `core/crates/proxy` here is an API stub, so building this repo alone produces a complete DNS blocker.
+- Source is published for inspection under [`LICENSE`](LICENSE) (all rights reserved; release APKs are free to use). Third-party lists and libraries keep their own licences in [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md) and Settings › About › Open-source licences.
+
+## Lightweight and optimized
+
+Aduster is built to stay out of the way of your battery, memory, and network speed:
+
+- Native Rust core compiled for 64-bit ARM with runtime LSE atomics (`+outline-atomics`) and 16 KB memory-page alignment.
+- DNS filter lists are compiled once on the phone into a binary hash table and memory-mapped straight into the engine, avoiding startup parsing and keeping background memory low.
+- Only DNS lookups enter Android's local VPN interface; all other app traffic goes straight to the network at full speed.
+- Browser pages are rewritten in bounded streaming slices with per-response CSP nonces so empty ad boxes are hidden before first paint without buffering full pages in memory.
+- Encrypted DNS (DoH and DoT) races a fresh socket after 1 second of silence on a dead connection instead of stalling for a 5-second timeout, closes idle connections after 30 seconds, and closes sockets cleanly while the screen is off.
+- Zero wakelocks and zero periodic wake-up timers while idle; filter lists update in one daily system job.
+
+Measured on one test phone in October 2026 loading eight web pages without and with Aduster; results vary by device and active lists.
+
+| Metric | Without Aduster | With Aduster |
+|---|---|---|
+| Browser CPU time loading pages | 128.8 s | 53.6 s |
+| Browser CPU time in the background | 4.9 s | 0.9 s |
+
+With protection always on, Aduster accounted for 0.36% of battery use and 0.2 s of CPU time per five idle minutes.
+
+## FAQ
+
+<details>
+<summary><strong>Why does page filtering need a certificate?</strong></summary>
+<br>
+Cleaning ads, anti-adblock walls, and cookie banners inside an HTTPS page requires reading the page locally, which a browser allows only for a certificate you explicitly trust. The certificate is generated on your phone during setup, its private key never leaves the app, and it is used only for browsers. Without it, Aduster still filters every app by DNS.
+</details>
+
+<details>
+<summary><strong>What if a site breaks?</strong></summary>
+<br>
+Open <strong>Filters › Custom › Fix a site</strong> to see what Aduster did and allow the site or add it to Never decrypt. You can also share a page from your browser to Aduster to pause filtering on that site for 15 minutes, tap a row in the Log to allow it, or pause protection from Home.
+</details>
+
+<details>
+<summary><strong>Why isn't Aduster on the Play Store?</strong></summary>
+<br>
+Google Play's policies prohibit apps that block ads in other apps. Official signed APKs are published here on GitHub Releases (and can be tracked automatically with Obtainium), signed with the same release key so updates install cleanly over earlier versions without losing your settings.
+</details>
+
+<details>
+<summary><strong>Will it affect my banking or payment apps?</strong></summary>
+<br>
+No. Banking, payment, sign-in, government, and CAPTCHA pages are never decrypted, and any app you want completely untouched can be added under <strong>Settings › Excluded apps</strong>.
+</details>
+
+<details>
+<summary><strong>Does it drain battery or slow down downloads?</strong></summary>
+<br>
+No. Android's local VPN carries DNS lookups only, so file downloads, video streams, and games go straight to the network at full speed. Aduster holds no wakelocks or periodic wake-up timers while idle, and measured 0.36% of battery use with protection always on.
+</details>
+
+<details>
+<summary><strong>Which browsers support page filtering?</strong></summary>
+<br>
+Page filtering targets Chromium browsers (including Custom Tabs opened inside other apps) and is verified in Google's browser and Brave. Other Chromium browsers (Edge, Samsung Internet, Opera, Vivaldi) are expected to work and automatically fall back to DNS filtering if they do not trust the certificate. Firefox receives DNS filtering only by design.
+</details>
+
+<details>
+<summary><strong>Can I use Aduster alongside another VPN?</strong></summary>
+<br>
+No. Android allows only one active VPN app at a time, so Aduster's local DNS VPN cannot run simultaneously with another VPN.
+</details>
+
+<details>
+<summary><strong>Does it work on IPv6 networks?</strong></summary>
+<br>
+Dual-stack IPv6 networks are tested and supported. IPv6-only networks (NAT64 and 464XLAT) are implemented and unit-tested, though not yet verified on a live carrier network. If your network has broken IPv6, you can enable <strong>IPv4-only answers</strong> in Settings › DNS server › Advanced DNS settings.
+</details>
+
+<details>
+<summary><strong>Technical notes and edge cases</strong></summary>
+<br>
+<ul>
+  <li>DNS answers larger than the payload size a client advertised are forwarded intact rather than truncated, and TCP retries of such lookups are reset. Ordinary lookups stay well below this threshold.</li>
+  <li>Over plain HTTP (not HTTPS), a public page can still embed a local network device such as a router admin page in a frame; Aduster cannot reliably distinguish that frame from a clicked link without breaking legitimate local links.</li>
+</ul>
+</details>
 
 ## Build the public part
 
-The public build is the app with the DNS engine; page filtering is not part of it.
-
 <details>
-<summary>Requirements and commands</summary>
-
-You need JDK 17, the Android SDK (found through `ANDROID_HOME` or `local.properties`) with
-platform 37 and NDK `30.0.16248370`, `rustup` (the Rust version, its components and the
-Android target are pinned in `core/rust-toolchain.toml`), and `cargo-ndk`:
+<summary><strong>Requirements and commands</strong></summary>
+<br>
+Builds the app and DNS engine without the private page-filtering engine. Requires JDK 17, Android SDK (`ANDROID_HOME` or `local.properties`) with platform 37 and NDK `30.0.16248370`, `rustup` (toolchain pinned in `core/rust-toolchain.toml`), and `cargo-ndk`:
 
 ```sh
 cargo install cargo-ndk
@@ -197,45 +210,17 @@ cd aduster
 ./gradlew :app:assembleDebug
 ```
 
-The APK is `app/build/outputs/apk/debug/app-debug.apk`, signed with the standard debug key, so
-it does not install over the release (uninstall that first). Tests and checks, from the
-repository's root:
+Output: `app/build/outputs/apk/debug/app-debug.apk` (uninstall any release build first). Checks:
 
 ```sh
 (cd core && cargo test --workspace && cargo clippy --workspace --all-targets -- -D warnings)
 ./gradlew :app:testDebugUnitTest :app:lintDebug
 ```
 
-CI runs the Rust tests, clippy with warnings as errors, the Kotlin tests, lint and a debug build
-on every push. DNS lists are downloaded and compiled on the phone into a memory-mapped hash
-table, which the engine only loads; the native library makes only `JNI_OnLoad` visible to the
-app and is aligned for 16 KB memory pages.
-
-</details>
-
-## FAQ
-
-<details>
-<summary>Why a certificate?</summary>
-
-To filter a page, Aduster has to read it, and an HTTPS page can only be read by something the
-browser trusts. The certificate is made on your phone when you set it up, its key never leaves
-the app, and it is used only for browsers. Without it, Aduster still filters by DNS.
-
-</details>
-
-<details>
-<summary>What if a site breaks?</summary>
-
-Open Filters › Custom and enter the site under Fix a site: it lists what Aduster did there and
-offers the fix, such as Allow on this site or Never decrypt. From the browser, share the page
-to Aduster: it can stop filtering that site for 15 minutes or apply the same fixes. You can also
-tap a blocked row in the Log and allow it, or pause Aduster for a while from Home.
-
 </details>
 
 ## Contact
 
-Email arda@aduster.site. For security problems, see [`SECURITY.md`](SECURITY.md).
+Email arda@aduster.site. For security reports, see [`SECURITY.md`](SECURITY.md).
 
 Copyright 2026 Arda Başal. All rights reserved.
