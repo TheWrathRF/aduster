@@ -126,7 +126,7 @@ import java.time.format.DateTimeFormatter
 import java.util.Locale
 import java.util.TimeZone
 
-private val KINDS = listOf("All", "Blocked", "Filtered", "Allowed")
+private val KINDS = listOf("All", "Blocked", "Allowed")
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
@@ -143,6 +143,7 @@ fun LogScreen(vm: MainViewModel, open: (Sub) -> Unit = {}) {
     // Kept across tab switches and recreation.
     var query by rememberSaveable { mutableStateOf("") }
     var kind by rememberSaveable { mutableIntStateOf(0) }
+    val activeKind = kind.coerceIn(0, KINDS.lastIndex)
     var inBrowsers by rememberSaveable { mutableStateOf(false) }
     var pages by rememberSaveable { mutableStateOf(false) }
     var app by rememberSaveable { mutableStateOf<Int?>(null) }
@@ -181,11 +182,11 @@ fun LogScreen(vm: MainViewModel, open: (Sub) -> Unit = {}) {
     // until the first one is ready (no "Nothing logged yet" flash).
     var rows by remember { mutableStateOf<List<LogLine>?>(null) }
     val logRead by vm.logRead.collectAsStateWithLifecycle()
-    LaunchedEffect(entries, query, kind, inBrowsers, pages, app, labels, browsers, logRead) {
+    LaunchedEffect(entries, query, activeKind, inBrowsers, pages, app, labels, browsers, logRead) {
         // Not read from the core yet: an empty log is not "Nothing logged yet".
         if (entries.isEmpty() && !logRead) return@LaunchedEffect
         rows = withContext(Dispatchers.Default) {
-            ledgerOf(entries.filter { logMatches(it, kind, inBrowsers, pages, app, query, browsers) { uid -> appName(labels, uid) } })
+            ledgerOf(entries.filter { logMatches(it, activeKind, inBrowsers, pages, app, query, browsers) { uid -> appName(labels, uid) } })
         }
     }
     val lines = rows.orEmpty()
@@ -227,8 +228,8 @@ fun LogScreen(vm: MainViewModel, open: (Sub) -> Unit = {}) {
     }
     // A changed filter starts at the top; coming back to the tab keeps the place.
     var lastFilters by rememberSaveable { mutableStateOf("") }
-    LaunchedEffect(query, kind, inBrowsers, pages, app) {
-        val key = "$query|$kind|$inBrowsers|$pages|$app"
+    LaunchedEffect(query, activeKind, inBrowsers, pages, app) {
+        val key = "$query|$activeKind|$inBrowsers|$pages|$app"
         if (lastFilters.isNotEmpty() && lastFilters != key) {
             pinnedTop = true
             seenSeq = topSeq
@@ -258,7 +259,7 @@ fun LogScreen(vm: MainViewModel, open: (Sub) -> Unit = {}) {
         Spacer(Modifier.height(4.dp))
         UnderlineTabs(
             options = KINDS,
-            selected = kind,
+            selected = activeKind,
             onSelect = { kind = it },
             trailing = {
                 Box(
@@ -549,7 +550,7 @@ internal sealed class LogLine(val key: Any) {
 internal val LogItem.connection: Boolean get() = qtype == 0 && action != QueryAction.FILTERED
 
 /**
- * Whether [e] is shown: [kind] 0 all, 1 blocked, 2 filtered (in a page), 3 allowed (answered: a
+ * Whether [e] is shown: [kind] 0 all, 1 blocked (DNS and page blocks), 2 allowed (answered: a
  * failed lookup was never allowed); [inBrowsers] only browsers' lookups and what the page filter
  * saw; [pages] only what the page filter saw (connections and requests in pages); [app] one app;
  * [query] part of the domain or the app's name. Pause and resume markers divide the list whatever
@@ -559,8 +560,7 @@ internal fun logMatches(e: LogItem, kind: Int, inBrowsers: Boolean, pages: Boole
     val q = query.trim().lowercase()
     if (e.action.marker) return q.isEmpty() && app == null
     if (kind == 1 && !e.action.blocked) return false
-    if (kind == 2 && e.action != QueryAction.FILTERED) return false
-    if (kind == 3 && !e.action.answered) return false
+    if (kind == 2 && !e.action.answered) return false
     // Other apps' connections go through the proxy too (qtype 0): only browsers' rows count.
     val browser = e.uid in browsers || e.action == QueryAction.FILTERED
     if (pages && (e.qtype != 0 || !browser)) return false

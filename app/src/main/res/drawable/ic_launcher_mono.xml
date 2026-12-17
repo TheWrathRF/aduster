@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- Themed (monochrome) launcher icon: the mark without the accent bar. -->
+<!-- Themed (monochrome) launcher icon: the full "a" monogram including the filter bar. -->
 <vector xmlns:android="http://schemas.android.com/apk/res/android"
     android:width="108dp"
     android:height="108dp"
@@ -31,5 +31,8 @@
         <path
             android:fillColor="#FFFFFFFF"
             android:pathData="M65.5,32.5a4.5,4.5 0,0 1,9 0v47.5a4.5,4.5 0,0 1,-9 0z" />
+        <path
+            android:fillColor="#FFFFFFFF"
+            android:pathData="M35.5,55.5h11a2.5,2.5 0,0 1,0 5h-11a2.5,2.5 0,0 1,0 -5z" />
     </group>
 </vector>

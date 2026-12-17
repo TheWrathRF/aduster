@@ -366,11 +366,10 @@ class UiLogicTest {
         val all = listOf(dnsBlocked, pageBlocked, connection, browserLookup, failed)
         assertTrue(all.all { keep(it) })
         assertEquals(listOf(true, true, false, false, false), all.map { keep(it, kind = 1) })
-        assertEquals(listOf(false, true, false, false, false), all.map { keep(it, kind = 2) })
-        assertEquals(listOf(false, false, true, true, false), all.map { keep(it, kind = 3) })
+        assertEquals(listOf(false, false, true, true, false), all.map { keep(it, kind = 2) })
         // Blocked in browsers; allowed in pages (the browsers' connections).
         assertEquals(listOf(false, true, false, false, false), all.map { keep(it, kind = 1, inBrowsers = true) })
-        assertEquals(listOf(false, false, true, false, false), all.map { keep(it, kind = 3, pages = true) })
+        assertEquals(listOf(false, false, true, false, false), all.map { keep(it, kind = 2, pages = true) })
         assertEquals(listOf(true, false, false, false, true), all.map { keep(it, only = 10) })
         assertTrue(keep(browserLookup, query = "brow") && keep(browserLookup, query = "NEWS ") && !keep(dnsBlocked, query = "news"))
         // Markers divide the list whatever the view, but not a search or one app's rows.

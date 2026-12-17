@@ -12,7 +12,6 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
-import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
@@ -45,7 +44,9 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.currentStateAsState
 import app.aduster.ui.theme.LocalPalette
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.math.PI
 import kotlin.math.cos
 import kotlin.math.exp
@@ -127,6 +128,7 @@ private val THUMB_REST = floatArrayOf(-15f, 13f, -21f, 12f, -21f, 3f, -21f, -2f,
 private val THUMB_OPEN = floatArrayOf(-12f, 11f, -17f, 7f, -20f, 0f, -23f, -7f, -17f, -10f, -14f, -6f, -13f, -12f, -12f, -19f, -5f, -17f, 0f, -21f, 5f, -17f, 13f, -18f, 14f, -10f, 15f, 0f, 15f, 11f, 6f, 13f, -5f, 16f, -12f, 11f)
 private val FINGERS_REST = floatArrayOf(-6f, 13f, -6f, 6f, 6f, 13f, 6f, 6f)
 private val FINGERS_OPEN = floatArrayOf(-5f, -16f, -5f, -9f, 5f, -16f, 5f, -9f)
+private val BLINK_TIMES = doubleArrayOf(.39, 2.12, 4.94, 7.06, 7.33, 10.92)
 
 private fun morph(a: FloatArray, b: FloatArray, turn: Double) = FloatArray(a.size) { (a[it] + (b[it] - a[it]) * turn).toFloat() }
 
@@ -144,7 +146,7 @@ internal fun mascotPose(t: Double, s: MascotState): MascotPose {
     fun at(time: Double, hold: Double) = pulse(cycle, time, .19, hold, .32)
     val gaze = (at(.46, .81) * -1 + at(1.53, .62) * .78 + at(4.34, .71) * .58 - at(7.13, 1.12) * .6 + at(9.93, .5) * .94) * rhythm
     val glance = (at(.52, .72) * .3 - at(1.55, .64) * .31 + at(4.25, .7) * .52 - at(7.19, 1.05) * .64 + at(9.93, .47) * .22) * rhythm
-    val blink = doubleArrayOf(.39, 2.12, 4.94, 7.06, 7.33, 10.92).sumOf { pulse(cycle, it, .068, .015, .102) } * rhythm
+    val blink = BLINK_TIMES.sumOf { pulse(cycle, it, .068, .015, .102) } * rhythm
     val hello = pulse(greet, .065, .23, 1.0, .24) * awake
     val wave = pulse(greet, .09, .36, .72, .41) * awake
     val windup = pulse(greet, -.001, .108, 0.0, .13) * awake
@@ -209,8 +211,8 @@ internal fun mascotPose(t: Double, s: MascotState): MascotPose {
         handX = (tipX + 1.5 * wave).toFloat(),
         handY = (tipY + 12 - 20 * wave).toFloat(),
         wrist = (3 + 10 * wave + 17.5 * waveTwist).toFloat(),
-        thumb = morph(THUMB_REST, THUMB_OPEN, turn),
-        fingers = morph(FINGERS_REST, FINGERS_OPEN, turn),
+        thumb = if (turn <= 0.0) THUMB_REST else morph(THUMB_REST, THUMB_OPEN, turn),
+        fingers = if (turn <= 0.0) FINGERS_REST else morph(FINGERS_REST, FINGERS_OPEN, turn),
         palm = turn.toFloat(),
         rim = (1 - turn).toFloat(),
         hello = ease(.8, 1.0, wave).toFloat(),
@@ -235,7 +237,7 @@ internal class MascotMotion(private val start: Double) {
     private var amount = 0.0
     private var target: Double? = null
     private var from = 0.0
-    private var change = 0.0
+    private var change = -100.0
     private var current: Double? = null
     private var last = 0.0
     private var freezeUntil = -100.0
@@ -305,6 +307,14 @@ internal class MascotMotion(private val start: Double) {
         return mascotPose(t, MascotState(sleep, greet = now - hi, stir = now - peek, wake = now - woke, lookX = fx, lookY = fy, focus = amount))
     }
 
+    /** True during a tap gesture, wake/sleep morph, or finger glance (short bursts needing higher fps). */
+    fun isActive(now: Double): Boolean =
+        (now - hi < 1.85) || (now - peek < 0.90) || (now - woke < 1.15) ||
+            (now - change < 0.85) || (now - attention < 1.25) || amount > 0.01
+
+    /** Target delay between frames: 33 ms (~30 fps) during gestures/morphs, 50 ms (20 fps) while idle. */
+    fun frameIntervalMs(now: Double): Long = if (isActive(now)) 33L else 50L
+
     /** The animation stopped: the next frame starts from a normal step, not from a long gap. */
     fun pause() {
         last = 0.0
@@ -332,6 +342,8 @@ fun AdusterMascot(sleeping: Boolean, modifier: Modifier = Modifier) {
     val dark = LocalPalette.current.dark
     val scene = if (dark) DarkScene else LightScene
     val motion = remember { MascotMotion(now()).apply { setSleeping(sleeping, now()) } }
+    val scratch = remember { MascotScratch() }
+    val wakeSignal = remember { Channel<Unit>(Channel.CONFLATED) }
     val lifecycle by LocalLifecycleOwner.current.lifecycle.currentStateAsState()
     val resumed = lifecycle.isAtLeast(Lifecycle.State.RESUMED)
     var onScreen by remember { mutableStateOf(false) }
@@ -345,6 +357,9 @@ fun AdusterMascot(sleeping: Boolean, modifier: Modifier = Modifier) {
         motion.setSleeping(sleeping, now())
         motion.quiet = !animate
     }
+    LaunchedEffect(sleeping) {
+        if (animating) wakeSignal.trySend(Unit)
+    }
     LaunchedEffect(animate, sleeping) {
         if (!animate) {
             motion.pause()
@@ -354,7 +369,9 @@ fun AdusterMascot(sleeping: Boolean, modifier: Modifier = Modifier) {
     LaunchedEffect(animate) {
         if (!animate) return@LaunchedEffect
         while (true) {
-            withFrameNanos { t -> motion.frame(t / 1e9)?.let { pose = it } }
+            val t = now()
+            motion.frame(t)?.let { pose = it }
+            withTimeoutOrNull(motion.frameIntervalMs(t)) { wakeSignal.receive() }
         }
     }
     LaunchedEffect(smiles) {
@@ -366,7 +383,7 @@ fun AdusterMascot(sleeping: Boolean, modifier: Modifier = Modifier) {
     }
     fun tapped() {
         motion.tap(now())
-        if (motion.quiet) smiles++
+        if (motion.quiet) smiles++ else wakeSignal.trySend(Unit)
     }
 
     val label = if (sleeping) "Nudge the robot" else "Wave to the robot"
@@ -381,7 +398,10 @@ fun AdusterMascot(sleeping: Boolean, modifier: Modifier = Modifier) {
             .pointerInput(Unit) {
                 awaitEachGesture {
                     val down = awaitFirstDown()
-                    fun look(p: Offset) = motion.glance(2.0 * p.x / size.width - 1, 2.0 * p.y / size.height - 1, now())
+                    fun look(p: Offset) {
+                        motion.glance(2.0 * p.x / size.width - 1, 2.0 * p.y / size.height - 1, now())
+                        wakeSignal.trySend(Unit)
+                    }
                     look(down.position)
                     var moved = false
                     while (true) {
@@ -403,7 +423,7 @@ fun AdusterMascot(sleeping: Boolean, modifier: Modifier = Modifier) {
         withTransform({
             translate(size.width / 2, horizon - 186f * k)
             scale(k, k, Offset.Zero)
-        }) { drawRobot(pose, scene) }
+        }) { drawRobot(pose, scene, scratch) }
     }
 }
 
@@ -442,7 +462,19 @@ private val PalmShade = svg("M-10 10Q3 13 12 5Q10 14-1 12Z")
 private val Spark = svg("M103 107l4-7m4 16 8-3")
 private val Zee = svg("M0 0h12L0 14h12")
 
-private fun stroke(width: Float) = Stroke(width, cap = StrokeCap.Round, join = StrokeJoin.Round)
+private val Stroke2 = Stroke(2f, cap = StrokeCap.Round, join = StrokeJoin.Round)
+private val Stroke2_1 = Stroke(2.1f, cap = StrokeCap.Round, join = StrokeJoin.Round)
+private val Stroke2_5 = Stroke(2.5f, cap = StrokeCap.Round, join = StrokeJoin.Round)
+private val Stroke2_6 = Stroke(2.6f, cap = StrokeCap.Round, join = StrokeJoin.Round)
+private val Stroke3 = Stroke(3f, cap = StrokeCap.Round, join = StrokeJoin.Round)
+private val Stroke3_2 = Stroke(3.2f, cap = StrokeCap.Round, join = StrokeJoin.Round)
+private val Stroke3_5 = Stroke(3.5f, cap = StrokeCap.Round, join = StrokeJoin.Round)
+private val Stroke4 = Stroke(4f, cap = StrokeCap.Round, join = StrokeJoin.Round)
+private val Stroke4_6 = Stroke(4.6f, cap = StrokeCap.Round, join = StrokeJoin.Round)
+private val Stroke5_3 = Stroke(5.3f, cap = StrokeCap.Round, join = StrokeJoin.Round)
+private val Stroke14 = Stroke(14f, cap = StrokeCap.Round, join = StrokeJoin.Round)
+private val Stroke23 = Stroke(23f, cap = StrokeCap.Round, join = StrokeJoin.Round)
+private val Stroke30 = Stroke(30f, cap = StrokeCap.Round, join = StrokeJoin.Round)
 
 /** A gradient laid over [r] as SVG's bounding-box units place it (from x1,y1 to x2,y2 as fractions). */
 private fun boxGradient(r: Rect, x1: Float, y1: Float, x2: Float, y2: Float, stops: Array<Pair<Float, Color>>) =
@@ -450,40 +482,60 @@ private fun boxGradient(r: Rect, x1: Float, y1: Float, x2: Float, y2: Float, sto
 
 private fun shell(r: Rect) = boxGradient(r, .36f, 0f, .65f, 1f, ShellStops)
 
-/** A filled path in the robot's shell gradient with the dark outline. */
-private fun DrawScope.shellPath(p: Path, outline: Float = 3.5f) {
-    drawPath(p, shell(p.getBounds()))
-    drawPath(p, Outline, style = stroke(outline))
+private val ChestShellBrush = shell(ChestShell.getBounds())
+private val HeadShellBrush = shell(Rect(-74f, -48f, 74f, 51f))
+private val VisorGlassBrush = boxGradient(Rect(-61f, -35f, 61f, 35f), .6f, 0f, .6f, 1f, GlassStops)
+private val EarShellBrush = shell(Rect(66f, -15f, 81f, 20f))
+private val PawShellBrush = shell(Paw.getBounds())
+private val RestHandPath = Path().also { fillThumbPath(it, THUMB_REST) }
+private val RestHandBrush = shell(RestHandPath.getBounds())
+private val RestFingersPath = Path().apply {
+    moveTo(FINGERS_REST[0], FINGERS_REST[1]); lineTo(FINGERS_REST[2], FINGERS_REST[3])
+    moveTo(FINGERS_REST[4], FINGERS_REST[5]); lineTo(FINGERS_REST[6], FINGERS_REST[7])
+}
+private val EyesLayerBounds = Rect(-45f, -20f, 45f, 20f)
+private val SingleEyeLayerBounds = Rect(-12f, -16f, 12f, 16f)
+private val PalmLayerBounds = Rect(-20f, -16f, 20f, 18f)
+
+/** Reusable drawing scratch buffers so frames allocate zero native paths or paints. */
+private class MascotScratch {
+    val arm = Path()
+    val thumb = Path()
+    val fingers = Path()
+    val layerPaint = Paint()
 }
 
-private fun DrawScope.fillStroke(p: Path, fill: Color, outline: Float = 3.5f) {
+private fun DrawScope.fillStroke(p: Path, fill: Color, outline: Stroke = Stroke3_5) {
     drawPath(p, fill)
-    drawPath(p, Outline, style = stroke(outline))
+    drawPath(p, Outline, style = outline)
 }
 
-private fun DrawScope.roundRect(left: Float, top: Float, w: Float, h: Float, r: Float, fill: Brush, outline: Float) {
+private fun DrawScope.roundRect(left: Float, top: Float, w: Float, h: Float, r: Float, fill: Brush, outline: Stroke) {
     drawRoundRect(fill, Offset(left, top), Size(w, h), CornerRadius(r))
-    drawRoundRect(Outline, Offset(left, top), Size(w, h), CornerRadius(r), style = stroke(outline))
+    drawRoundRect(Outline, Offset(left, top), Size(w, h), CornerRadius(r), style = outline)
 }
 
 /** Draws [block] at [alpha] as one layer (overlapping parts do not show through each other). */
-private inline fun DrawScope.layer(alpha: Float, block: DrawScope.() -> Unit) {
+private inline fun DrawScope.layer(alpha: Float, bounds: Rect, paint: Paint, block: DrawScope.() -> Unit) {
     if (alpha <= 0.002f) return
     if (alpha >= 0.998f) {
         block()
         return
     }
-    drawContext.canvas.saveLayer(Rect(-400f, -400f, 400f, 400f), Paint().apply { this.alpha = alpha })
+    paint.alpha = alpha
+    drawContext.canvas.saveLayer(bounds, paint)
     block()
     drawContext.canvas.restore()
 }
 
-private fun line(x1: Float, y1: Float, x2: Float, y2: Float) = Path().apply {
+private fun fillLine(out: Path, x1: Float, y1: Float, x2: Float, y2: Float): Path = out.apply {
+    rewind()
     moveTo(x1, y1)
     lineTo(x2, y2)
 }
 
-private fun thumbPath(n: FloatArray) = Path().apply {
+private fun fillThumbPath(out: Path, n: FloatArray): Path = out.apply {
+    rewind()
     moveTo(n[0], n[1])
     quadraticTo(n[2], n[3], n[4], n[5])
     cubicTo(n[6], n[7], n[8], n[9], n[10], n[11])
@@ -497,7 +549,7 @@ private fun thumbPath(n: FloatArray) = Path().apply {
     close()
 }
 
-private fun DrawScope.drawRobot(p: MascotPose, s: Scene) {
+private fun DrawScope.drawRobot(p: MascotPose, s: Scene, scratch: MascotScratch) {
     drawPath(HaloPath, s.halo)
     drawPath(Halo2Path, s.halo2)
 
@@ -508,30 +560,32 @@ private fun DrawScope.drawRobot(p: MascotPose, s: Scene) {
 
     // The raised arm, only while waving (no paths built for it otherwise).
     if (p.arm > 0.002f) {
-        val sleeve = line(38f, 170f, p.elbowX, p.elbowY)
-        drawPath(sleeve, Outline, alpha = p.arm, style = stroke(30f))
-        drawPath(sleeve, Color(0xFFBDC9F5), alpha = p.arm, style = stroke(23f))
-        layer(p.arm) {
+        val sleeve = fillLine(scratch.arm, 38f, 170f, p.elbowX, p.elbowY)
+        drawPath(sleeve, Outline, alpha = p.arm, style = Stroke30)
+        drawPath(sleeve, Color(0xFFBDC9F5), alpha = p.arm, style = Stroke23)
+        val elbowBounds = Rect(p.elbowX - 18f, p.elbowY - 18f, p.elbowX + 18f, p.elbowY + 18f)
+        layer(p.arm, elbowBounds, scratch.layerPaint) {
             drawCircle(Color(0xFF8598CD), 14f, Offset(p.elbowX, p.elbowY))
-            drawCircle(Outline, 14f, Offset(p.elbowX, p.elbowY), style = stroke(3.5f))
+            drawCircle(Outline, 14f, Offset(p.elbowX, p.elbowY), style = Stroke3_5)
         }
-        val cuff = line(p.elbowX, p.elbowY, p.tipX, p.tipY)
-        drawPath(cuff, Outline, alpha = p.arm, style = stroke(30f))
-        drawPath(cuff, Color(0xFFBDC9F5), alpha = p.arm, style = stroke(23f))
-        drawPath(cuff, Color(0xFFE3E8FF), alpha = p.arm, style = stroke(14f))
+        val cuff = fillLine(scratch.arm, p.elbowX, p.elbowY, p.tipX, p.tipY)
+        drawPath(cuff, Outline, alpha = p.arm, style = Stroke30)
+        drawPath(cuff, Color(0xFFBDC9F5), alpha = p.arm, style = Stroke23)
+        drawPath(cuff, Color(0xFFE3E8FF), alpha = p.arm, style = Stroke14)
     }
 
     // The chest breathes from its base.
     scale(1f, p.lungs, Offset(0f, 185f)) {
-        shellPath(ChestShell)
+        drawPath(ChestShell, ChestShellBrush)
+        drawPath(ChestShell, Outline, style = Stroke3_5)
         drawPath(ChestShade, Color(0xFF9BAEDC))
         fillStroke(Collar, Color(0xFF7181F3))
         withTransform({
             translate(-8f, 166f)
             scale(.68f, .68f, Offset.Zero)
         }) {
-            drawPath(LogoBody, Color(0xFF5B6CA3))
-            drawPath(LogoBar, Color(0xFF8C9CCC))
+            drawPath(LogoBody, Color(0xFF2E3A5E))
+            drawPath(LogoBar, Color(0xFF0F766E))
         }
     }
 
@@ -539,80 +593,93 @@ private fun DrawScope.drawRobot(p: MascotPose, s: Scene) {
         translate(p.headX, p.headY)
         rotate(p.tilt, Offset.Zero)
     }) {
-        roundRect(-74f, -48f, 148f, 99f, 43f, shell(Rect(-74f, -48f, 74f, 51f)), 3.5f)
+        roundRect(-74f, -48f, 148f, 99f, 43f, HeadShellBrush, Stroke3_5)
         drawPath(ChinShade, Color(0xFF9AAEDD))
-        drawPath(Gleam, Color.White, style = stroke(4f))
+        drawPath(Gleam, Color.White, style = Stroke4)
         rotate(p.antenna, Offset(-45f, -40f)) {
-            fillStroke(Aerial, Color(0xFF8799C7), 2.6f)
+            fillStroke(Aerial, Color(0xFF8799C7), Stroke2_6)
             drawCircle(Color(0xFFC4CEEE), 7f, Offset(-56f, -62f))
-            drawCircle(Outline, 7f, Offset(-56f, -62f), style = stroke(3f))
+            drawCircle(Outline, 7f, Offset(-56f, -62f), style = Stroke3)
             drawCircle(Color(0xFF91EBFF), 12f, Offset(-56f, -62f), alpha = p.flare)
             drawCircle(Color(0xFF81F8FF), 5.6f, Offset(-56f, -62f), alpha = p.light)
             drawCircle(Color.White, 2f, Offset(-58f, -64f))
         }
         translate(p.visorX, p.visorY) {
-            roundRect(-61f, -35f, 122f, 70f, 31f, boxGradient(Rect(-61f, -35f, 61f, 35f), .6f, 0f, .6f, 1f, GlassStops), 3f)
+            roundRect(-61f, -35f, 122f, 70f, 31f, VisorGlassBrush, Stroke3)
             drawPath(VisorGleam, Color(0xFF465283), alpha = .45f)
             translate(p.irisX, p.irisY) {
-                layer(p.openAlpha) {
+                layer(p.openAlpha, EyesLayerBounds, scratch.layerPaint) {
                     scale(1f, p.openScale, Offset.Zero) {
-                        for (k in intArrayOf(-1, 1)) {
-                            layer(if (k < 0) p.leftEye else 1f) {
-                                translate(k * 20f, 0f) {
-                                    drawRoundRect(Color(0xFFA1F5FF), Offset(-5.5f, -12f), Size(11f, 24f), CornerRadius(5.5f))
-                                    drawPath(EyeGlint, Color(0xFFECFFFF), style = stroke(4.6f))
-                                }
+                        translate(-20f, 0f) {
+                            layer(p.leftEye, SingleEyeLayerBounds, scratch.layerPaint) {
+                                drawRoundRect(Color(0xFFA1F5FF), Offset(-5.5f, -12f), Size(11f, 24f), CornerRadius(5.5f))
+                                drawPath(EyeGlint, Color(0xFFECFFFF), style = Stroke4_6)
                             }
+                        }
+                        translate(20f, 0f) {
+                            drawRoundRect(Color(0xFFA1F5FF), Offset(-5.5f, -12f), Size(11f, 24f), CornerRadius(5.5f))
+                            drawPath(EyeGlint, Color(0xFFECFFFF), style = Stroke4_6)
                         }
                     }
                 }
-                drawPath(LeftLid, Color(0xFFA3DFF8), alpha = p.leftLid, style = stroke(5.3f))
-                drawPath(RightLid, Color(0xFFA3DFF8), alpha = p.rightLid, style = stroke(5.3f))
-                drawPath(Grin, Color(0xFF9BF6FF), alpha = p.grin, style = stroke(5.3f))
+                drawPath(LeftLid, Color(0xFFA3DFF8), alpha = p.leftLid, style = Stroke5_3)
+                drawPath(RightLid, Color(0xFFA3DFF8), alpha = p.rightLid, style = Stroke5_3)
+                drawPath(Grin, Color(0xFF9BF6FF), alpha = p.grin, style = Stroke5_3)
             }
         }
-        for (k in floatArrayOf(-1f, 1f)) {
-            scale(k, 1f, Offset.Zero) {
-                roundRect(66f, -15f, 15f, 35f, 7f, shell(Rect(66f, -15f, 81f, 20f)), 3f)
-                drawPath(EarLine, Color(0xFF63739E), style = stroke(3f))
-            }
+        scale(-1f, 1f, Offset.Zero) {
+            roundRect(66f, -15f, 15f, 35f, 7f, EarShellBrush, Stroke3)
+            drawPath(EarLine, Color(0xFF63739E), style = Stroke3)
         }
-        drawPath(Vents, Color(0xFF586893), style = stroke(2.5f))
+        roundRect(66f, -15f, 15f, 35f, 7f, EarShellBrush, Stroke3)
+        drawPath(EarLine, Color(0xFF63739E), style = Stroke3)
+        drawPath(Vents, Color(0xFF586893), style = Stroke2_5)
     }
 
     withTransform({
         translate(-64f, 183f)
         rotate(-3f, Offset.Zero)
     }) {
-        shellPath(Paw)
+        drawPath(Paw, PawShellBrush)
+        drawPath(Paw, Outline, style = Stroke3_5)
         drawPath(PawRim, Color(0xFFA2B2E0))
-        drawPath(PawLines, Color(0xFF707DA8), style = stroke(2f))
+        drawPath(PawLines, Color(0xFF707DA8), style = Stroke2)
     }
 
     withTransform({
         translate(p.handX, p.handY)
         rotate(p.wrist, Offset(0f, 10f))
     }) {
-        shellPath(thumbPath(p.thumb))
-        drawPath(PawRim, Color(0xFFA2B2E0), alpha = p.rim)
-        val f = p.fingers
-        val fingers = Path().apply {
-            moveTo(f[0], f[1]); lineTo(f[2], f[3])
-            moveTo(f[4], f[5]); lineTo(f[6], f[7])
-        }
-        drawPath(fingers, Color(0xFF7585B1), style = stroke(2.1f))
-        layer(p.palm) {
-            drawPath(PalmLine, Color(0xFF7585B1), style = stroke(2.1f))
-            drawPath(PalmShade, Color(0xFFA6B6E3))
+        if (p.palm <= 0.001f) {
+            drawPath(RestHandPath, RestHandBrush)
+            drawPath(RestHandPath, Outline, style = Stroke3_5)
+            drawPath(PawRim, Color(0xFFA2B2E0), alpha = p.rim)
+            drawPath(RestFingersPath, Color(0xFF7585B1), style = Stroke2_1)
+        } else {
+            val handPath = fillThumbPath(scratch.thumb, p.thumb)
+            drawPath(handPath, shell(handPath.getBounds()))
+            drawPath(handPath, Outline, style = Stroke3_5)
+            drawPath(PawRim, Color(0xFFA2B2E0), alpha = p.rim)
+            val f = p.fingers
+            val fingers = scratch.fingers.apply {
+                rewind()
+                moveTo(f[0], f[1]); lineTo(f[2], f[3])
+                moveTo(f[4], f[5]); lineTo(f[6], f[7])
+            }
+            drawPath(fingers, Color(0xFF7585B1), style = Stroke2_1)
+            layer(p.palm, PalmLayerBounds, scratch.layerPaint) {
+                drawPath(PalmLine, Color(0xFF7585B1), style = Stroke2_1)
+                drawPath(PalmShade, Color(0xFFA6B6E3))
+            }
         }
     }
 
-    translate(0f, p.sparkY) { drawPath(Spark, s.accent, alpha = p.hello, style = stroke(3.2f)) }
+    translate(0f, p.sparkY) { drawPath(Spark, s.accent, alpha = p.hello, style = Stroke3_2) }
 
     for (z in p.z) {
         if (z[2] <= 0.002f) continue
         translate(z[0], z[1]) {
-            scale(z[3], z[3], Offset.Zero) { drawPath(Zee, s.accent, alpha = z[2], style = stroke(3.2f)) }
+            scale(z[3], z[3], Offset.Zero) { drawPath(Zee, s.accent, alpha = z[2], style = Stroke3_2) }
         }
     }
 }

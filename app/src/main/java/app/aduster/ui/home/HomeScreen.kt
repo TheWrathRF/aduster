@@ -220,7 +220,7 @@ fun HomeScreen(
                     ) {
                         Box(Modifier.size(26.dp)) {
                             Icon(AdIcons.LogoBody, null, tint = p.text, modifier = Modifier.size(26.dp))
-                            Icon(AdIcons.LogoBar, null, tint = p.text2, modifier = Modifier.size(26.dp))
+                            Icon(AdIcons.LogoBar, null, tint = p.accent, modifier = Modifier.size(26.dp))
                         }
                         val detail = statusDetail(state, s.pausedUntil)
                         Column {

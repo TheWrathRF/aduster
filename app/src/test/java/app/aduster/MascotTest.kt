@@ -132,4 +132,19 @@ class MascotTest {
         m.frame(3.0)
         assertEquals("awake again", 0f, m.frame(3.5)!!.leftLid, 0f)
     }
+
+    /** Idle animation paces down to 20 fps (50 ms); gestures and morphs boost to 30 fps (33 ms) briefly. */
+    @Test
+    fun adaptiveFramePacingSlowsWhenIdleAndBoostsOnInteraction() {
+        val m = MascotMotion(0.0)
+        m.setSleeping(false, 0.0)
+        m.quiet = false
+        assertFalse(m.isActive(2.0))
+        assertEquals(50L, m.frameIntervalMs(2.0))
+        m.tap(2.0)
+        assertTrue(m.isActive(2.5))
+        assertEquals(33L, m.frameIntervalMs(2.5))
+        assertFalse(m.isActive(4.5))
+        assertEquals(50L, m.frameIntervalMs(4.5))
+    }
 }

@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- Status bar / notification / tile icon: the "a" mark (no accent bar), glyph centred in a
-     60-unit square so it fills the 24 dp icon like the system's own. -->
+<!-- Status bar / notification / tile icon: the full "a" mark with its filter bar, glyph centred in
+     a 60-unit square so it fills the 24 dp icon like the system's own. -->
 <vector xmlns:android="http://schemas.android.com/apk/res/android"
     android:width="24dp"
     android:height="24dp"
@@ -26,5 +26,8 @@
         <path
             android:fillColor="#FFFFFFFF"
             android:pathData="M65.5,32.5a4.5,4.5 0,0 1,9 0v47.5a4.5,4.5 0,0 1,-9 0z" />
+        <path
+            android:fillColor="#FFFFFFFF"
+            android:pathData="M35.5,55.5h11a2.5,2.5 0,0 1,0 5h-11a2.5,2.5 0,0 1,0 -5z" />
     </group>
 </vector>
