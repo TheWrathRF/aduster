@@ -28,8 +28,8 @@ android {
         applicationId = "app.aduster"
         minSdk = 33
         targetSdk = 36
-        versionCode = 11
-        versionName = "3.0.0"
+        versionCode = 12
+        versionName = "3.0.1"
         ndk { abiFilters += "arm64-v8a" }
         // heapprofd from adb needs a profileable app; only the profiling build is one.
         manifestPlaceholders["profileableShell"] = project.hasProperty("keepNativeSymbols").toString()
