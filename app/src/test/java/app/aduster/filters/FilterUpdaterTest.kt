@@ -240,6 +240,7 @@ class FilterUpdaterTest {
         val compiledSpecs = mutableListOf<String>()
         var failLists: String? = null
         var failUser: String? = null
+        var omitIds: Set<String> = emptySet()
         override fun compile(spec: String, out: String, dns: String): String {
             compiles++
             compiledOuts += out
@@ -249,10 +250,12 @@ class FilterUpdaterTest {
             if (err != null) return """{"ok":false,"error":"$err"}"""
             val rules = if (isUser) 2 else 5
             val candidates = if (isUser) userCandidates else 1
+            val names = Regex(""""name":"([^"]+)"""").findAll(spec).map { it.groupValues[1] }.filter { it !in omitIds }.toList()
+            val listsJson = names.joinToString(",") { """{"name":"$it","rules":$rules,"dns":0}""" }
             java.io.File(out).writeText("engine $compiles")
             java.io.File(out.removeSuffix(".dat") + ".extra").writeText("extra $compiles")
             java.io.File(out.removeSuffix(".dat") + ".count").writeText("""{"rules":$rules}""")
-            return """{"ok":true,"rules":$rules,"lists":[],"dns_digest":"$dnsDigest","exception_candidates":$candidates}"""
+            return """{"ok":true,"rules":$rules,"lists":[$listsJson],"dns_digest":"$dnsDigest","exception_candidates":$candidates}"""
         }
         override fun digest(dat: String, dns: String): String {
             digests++
@@ -1049,6 +1052,80 @@ class FilterUpdaterTest {
             assertEquals(0, run().checked)
         } finally {
             server.stop(0)
+            tmp.deleteRecursively()
+        }
+    }
+
+    /**
+     * Removing a DNS list recompiles the page engine even when the DNS exception digest stays
+     * unchanged, so web rules that were dropped as DNS-covered come back.
+     */
+    @Test
+    fun disablingDnsListRecompilesWebEngine() {
+        val tmp = Files.createTempDirectory("aduster-web-dns-set").toFile()
+        try {
+            val store = FilterStore(tmp)
+            val l = FilterList("w", "Web", "https://lists.test/w.txt", true, Group.WEB, true, "")
+            store.raw("w").writeText("||tracker.test^\$script\n")
+            store.dnsTable.writeText("dns 1")
+            store.writeMeta(store.readMeta().copy(compiledSignature = "core:10:1|extra-dns:20:1|format=1"))
+            val native = FakeWeb("same-digest")
+            assertEquals(true, FilterUpdater.compileWebFiles(store, listOf(l), "", false, native))
+            assertEquals(1, native.compiles)
+            // Same DNS list set with changed file contents and same digest: skipped.
+            store.dnsTable.writeText("dns 2")
+            store.writeMeta(store.readMeta().copy(compiledSignature = "core:11:2|extra-dns:25:2|format=1"))
+            assertEquals(false, FilterUpdater.compileWebFiles(store, listOf(l), "", false, native))
+            assertEquals(1, native.compiles)
+            // Disabling a DNS list changes the set: web engine recompiles even with the same digest.
+            store.dnsTable.writeText("dns 3")
+            store.writeMeta(store.readMeta().copy(compiledSignature = "core:11:2|format=1"))
+            assertEquals(true, FilterUpdater.compileWebFiles(store, listOf(l), "", false, native))
+            assertEquals(2, native.compiles)
+            // Flipping allow flag on a DNS source also recompiles.
+            store.writeMeta(store.readMeta().copy(compiledSignature = "core:11:2|xiaomi:30:1:allow|format=1"))
+            assertEquals(true, FilterUpdater.compileWebFiles(store, listOf(l), "", false, native))
+            assertEquals(3, native.compiles)
+            // Removing all DNS sources also recompiles.
+            store.writeMeta(store.readMeta().copy(compiledSignature = ""))
+            assertEquals(true, FilterUpdater.compileWebFiles(store, listOf(l), "", false, native))
+            assertEquals(4, native.compiles)
+        } finally {
+            tmp.deleteRecursively()
+        }
+    }
+
+    /**
+     * When the page compiler returns ok without a requested list or user rules entry, the store
+     * keeps the old signature and records an error instead of locking in a partial engine.
+     */
+    @Test
+    fun compileWebRefusesMissingReturnedList() {
+        val tmp = Files.createTempDirectory("aduster-web-missing-list").toFile()
+        try {
+            val store = FilterStore(tmp)
+            val l1 = FilterList("first", "First", "https://lists.test/1.txt", true, Group.WEB, true, "")
+            val l2 = FilterList("second", "Second", "https://lists.test/2.txt", true, Group.WEB, true, "")
+            store.raw("first").writeText("##.a\n")
+            store.raw("second").writeText("##.b\n")
+            val native = FakeWeb("d1")
+            native.omitIds = setOf("second")
+            assertEquals(false, FilterUpdater.compileWebFiles(store, listOf(l1, l2), "", false, native))
+            val meta = store.readMeta()
+            assertEquals("", meta.webSignature)
+            assertNotNull(meta.webError)
+            assertTrue(meta.webError!!.contains("second"))
+            // Once the list comes back, compiling succeeds and clears the error.
+            native.omitIds = emptySet()
+            assertEquals(true, FilterUpdater.compileWebFiles(store, listOf(l1, l2), "", false, native))
+            assertNull(store.readMeta().webError)
+            assertTrue(store.readMeta().webSignature.isNotEmpty())
+            // Missing user entry in the user compile also sets webError without saving user sig.
+            native.omitIds = setOf("user")
+            assertEquals(false, FilterUpdater.compileWebFiles(store, listOf(l1, l2), "site.test##.mine", false, native))
+            assertEquals("", store.readMeta().webUserSignature)
+            assertNotNull(store.readMeta().webError)
+        } finally {
             tmp.deleteRecursively()
         }
     }

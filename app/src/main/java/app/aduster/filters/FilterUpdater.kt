@@ -228,7 +228,7 @@ object FilterUpdater {
      * Bumped whenever the native page-filter compiler changes what it produces, so an app
      * update rebuilds the engine even when no list changed.
      */
-    private const val WEB_FORMAT = 14
+    private const val WEB_FORMAT = 15
     /**
      * The DNS table's format (the matcher's `TABLE_VERSION`): stored with the table's signature,
      * so an app update that changes it rebuilds the table instead of loading one it cannot read.
@@ -911,6 +911,16 @@ object FilterUpdater {
     private fun sha256(text: String): String =
         java.security.MessageDigest.getInstance("SHA-256").digest(text.toByteArray()).joinToString("") { "%02x".format(it) }
 
+    private fun dnsSourceSetKey(compiledSignature: String): String =
+        compiledSignature
+            .substringBeforeLast("|format=", "")
+            .split('|')
+            .filter { it.isNotEmpty() }
+            .joinToString(",") { part ->
+                val name = part.substringBefore(':')
+                if (part.endsWith(":allow")) "$name:allow" else name
+            }
+
     /**
      * Builds the page engine from the stored [lists] and the user's page rules [userWeb], unless
      * nothing it is built from changed (or [force]). The lists and the user's rules compile into
@@ -948,10 +958,11 @@ object FilterUpdater {
             return existed
         }
         val dns = if (store.dnsTable.exists()) store.dnsTable.path else ""
+        val dnsSet = dnsSourceSetKey(meta.compiledSignature)
         val base = lists.joinToString("|") { l ->
             val inc = store.includes(l.id).listFiles()?.sortedBy { it.name }?.joinToString(",") { "${it.name}:${fileSig(it)}" }.orEmpty()
             "${l.id}:${fileSig(store.raw(l.id))}[$inc]"
-        } + "|format=$WEB_FORMAT"
+        } + (if (dnsSet.isNotEmpty()) "|dnsSet=$dnsSet" else "") + "|format=$WEB_FORMAT"
         // Of the DNS table, the lists' engine only depends on which hosts named by page-list
         // exceptions it blocks (native side): other DNS list updates leave the engine, and with it
         // every cached page's revalidation marker, alone. Working that out takes ~2 s of CPU on a
@@ -999,8 +1010,15 @@ object FilterUpdater {
                 }
             }
             val out = Json.parseToJsonElement(native.compile(spec.toString(), store.webTable.path, dns)).jsonObject
-            if (out["ok"]?.jsonPrimitive?.content != "true") {
-                listsError = out["error"]?.jsonPrimitive?.content ?: "compile failed"
+            val expectedIds = lists.map { it.id }.toSet()
+            val returnedIds = (out["lists"] as? JsonArray)?.mapNotNull { it.jsonObject["name"]?.jsonPrimitive?.content }?.toSet().orEmpty()
+            val missingIds = expectedIds - returnedIds
+            if (out["ok"]?.jsonPrimitive?.content != "true" || missingIds.isNotEmpty()) {
+                listsError = if (out["ok"]?.jsonPrimitive?.content != "true") {
+                    out["error"]?.jsonPrimitive?.content ?: "compile failed"
+                } else {
+                    "missing lists in compile output: ${missingIds.sorted().joinToString(", ")}"
+                }
                 // Never pair a user pair with a missing, mismatched or older-format lists' engine;
                 // only continue updating the user pair when a valid current-format lists' engine
                 // is already on disk.
@@ -1072,8 +1090,14 @@ object FilterUpdater {
                     })
                 }
                 val out = Json.parseToJsonElement(native.compile(userSpec.toString(), store.webUserTable.path, dns)).jsonObject
-                if (out["ok"]?.jsonPrimitive?.content != "true") {
-                    store.writeMeta(meta.copy(webError = out["error"]?.jsonPrimitive?.content ?: "compile failed"))
+                val returnedUserIds = (out["lists"] as? JsonArray)?.mapNotNull { it.jsonObject["name"]?.jsonPrimitive?.content }?.toSet().orEmpty()
+                if (out["ok"]?.jsonPrimitive?.content != "true" || "user" !in returnedUserIds) {
+                    val err = if (out["ok"]?.jsonPrimitive?.content != "true") {
+                        out["error"]?.jsonPrimitive?.content ?: "compile failed"
+                    } else {
+                        "missing user rules in compile output"
+                    }
+                    store.writeMeta(meta.copy(webError = err))
                     return listsCompiled
                 }
                 val userRules = out["rules"]?.jsonPrimitive?.int ?: 0

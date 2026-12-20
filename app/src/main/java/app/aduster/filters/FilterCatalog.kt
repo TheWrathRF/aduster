@@ -117,7 +117,7 @@ object FilterCatalog {
         // uBO's "Cookie notices" pair: the AdGuard list misses many sites (EasyList Cookie adds
         // ~18,500 domains, uBO's ~3,300 with scriptlets that press "reject" on consent platforms,
         // e.g. the Guardian's).
-        FilterList("ubo-cookies", "uBlock Cookie Notices", "$UASSETS/annoyances-cookies.txt", true, Group.WEB_ANNOYANCES, true, "Consent platforms answered with \"reject\"", trusted = true),
+        FilterList("ubo-cookies", "uBlock Cookie Notices", "$UASSETS/annoyances-cookies.txt", true, Group.WEB_ANNOYANCES, true, "Dismisses cookie notices (rejects where offered)", trusted = true),
         FilterList("easylist-cookies", "EasyList Cookie", "https://ublockorigin.github.io/uAssets/thirdparties/easylist-cookies.txt", true, Group.WEB_ANNOYANCES, true, "Cookie banners on sites the other lists miss"),
         FilterList("adguard-popups", "AdGuard Popups", "$ADGUARD/19.txt", true, Group.WEB_ANNOYANCES, true, "Newsletter, subscription and other pop-ups"),
         FilterList("adguard-appbanners", "AdGuard Mobile App Banners", "$ADGUARD/20.txt", true, Group.WEB_ANNOYANCES, true, "\"Open in app\" banners"),
@@ -140,7 +140,7 @@ object FilterCatalog {
     val trustedCompanions = listOf(
         FilterList("adguard-base-trusted", "AdGuard Base (trusted rules)", "$ADGUARD_FULL/2.txt", true, Group.WEB, true, "Scriptlets AdGuard's uBO build leaves out", adguardTrustedOf = "adguard-base"),
         FilterList("adguard-turkish-trusted", "AdGuard Turkish (trusted rules)", "$ADGUARD_FULL/13.txt", true, Group.WEB_REGIONAL, true, "Scriptlets AdGuard's uBO build leaves out", adguardTrustedOf = "adguard-turkish"),
-        FilterList("adguard-cookies-trusted", "AdGuard Cookie Notices (trusted rules)", "$ADGUARD_FULL/18.txt", true, Group.WEB_ANNOYANCES, true, "Consent windows answered with \"reject\"", adguardTrustedOf = "adguard-cookies"),
+        FilterList("adguard-cookies-trusted", "AdGuard Cookie Notices (trusted rules)", "$ADGUARD_FULL/18.txt", true, Group.WEB_ANNOYANCES, true, "Dismisses cookie notices (rejects where offered)", adguardTrustedOf = "adguard-cookies"),
         FilterList("adguard-popups-trusted", "AdGuard Popups (trusted rules)", "$ADGUARD_FULL/19.txt", true, Group.WEB_ANNOYANCES, true, "Scriptlets AdGuard's uBO build leaves out", adguardTrustedOf = "adguard-popups"),
         FilterList("adguard-appbanners-trusted", "AdGuard Mobile App Banners (trusted rules)", "$ADGUARD_FULL/20.txt", true, Group.WEB_ANNOYANCES, true, "Scriptlets AdGuard's uBO build leaves out", adguardTrustedOf = "adguard-appbanners"),
         FilterList("adguard-annoyances-trusted", "AdGuard Other Annoyances (trusted rules)", "$ADGUARD_FULL/21.txt", true, Group.WEB_ANNOYANCES, true, "Scriptlets AdGuard's uBO build leaves out", adguardTrustedOf = "adguard-annoyances"),

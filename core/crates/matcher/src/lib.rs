@@ -59,8 +59,9 @@ impl Class {
         matches!(self, Class::Block | Class::ImportantBlock | Class::UserBlock)
     }
 
-    /// An allow rule matched the name itself: its CNAME chain is not checked either (as AdGuard
-    /// Home does: an allowlisted name is not CNAME-filtered).
+    /// True if an allow rule matched the name itself. Callers checking a CNAME chain compare
+    /// rule classes by rank (`c_hit.blocked() && c_hit.class > name_class`) rather than skipping
+    /// unconditionally for every allow class.
     pub fn is_allow(self) -> bool {
         matches!(self, Class::Allow | Class::ImportantAllow | Class::UserAllow)
     }

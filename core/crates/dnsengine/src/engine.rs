@@ -420,17 +420,18 @@ fn handle_query<W: TunWrite + 'static>(ctx: &Rc<Ctx<W>>, u: packet::Udp) {
         answer(ctx, &u, &q, uid, resp, Action::NoIpv6, None, t0);
         return;
     }
-    // A name an allow rule matched is not CNAME-checked: the user's own allow, and the lists'
-    // important allows such as YouTube's, must win over a cloaking block.
-    let allowed = hit.class.is_allow();
+    // Rank-based CNAME cloaking check: only a CNAME block strictly outranking the name's own
+    // class blocks it (UserAllow skips everything; ImportantAllow beats list blocks including
+    // ImportantBlock, while UserBlock beats ImportantAllow and ImportantBlock beats plain Allow).
+    let name_class = hit.class;
 
     let key = Key { name: q.name.as_str().into(), qtype: q.qtype, qclass: q.qclass, do_bit: q.do_bit };
     let cached = shared.cache.lock().get(&key, q.id, cfg.optimistic_cache, crate::clock::boot_ms());
     // A cached answer is checked for CNAME cloaking too (against the rules of now: a rule
     // added later applies at once, and a blocked alias need not be asked upstream again).
     if let Lookup::Fresh(_, Some(cn)) | Lookup::Stale(_, Some(cn)) = &cached
-        && !allowed
-        && let Some(why) = cname_blocked(shared, &cfg, &cn[..])
+        && name_class != matcher::Class::UserAllow
+        && let Some(why) = cname_blocked(shared, &cfg, &cn[..], name_class)
     {
         let resp = dns::blocked_response(u.payload, &q, cfg.block_mode, cfg.blocked_ttl);
         answer(ctx, &u, &q, uid, resp, Action::BlockedCname, if logging { why } else { None }, t0);
@@ -478,16 +479,17 @@ fn handle_query<W: TunWrite + 'static>(ctx: &Rc<Ctx<W>>, u: packet::Udp) {
 }
 
 /// The rule that blocks a name in a CNAME chain (CNAME cloaking: a first-party name that
-/// aliases a blocked tracker), when that check is on. Some(None): blocked, no description.
-fn cname_blocked<S: AsRef<str>>(shared: &Shared, cfg: &crate::Config, cnames: &[S]) -> Option<Option<(String, String)>> {
-    if cnames.is_empty() || !cfg.cname_check || !shared.filtering_active(cfg) {
+/// aliases a blocked tracker) when that check is on and the alias's block strictly outranks
+/// `name_class`. Some(None): blocked, no description.
+fn cname_blocked<S: AsRef<str>>(shared: &Shared, cfg: &crate::Config, cnames: &[S], name_class: matcher::Class) -> Option<Option<(String, String)>> {
+    if cnames.is_empty() || !cfg.cname_check || !shared.filtering_active(cfg) || name_class == matcher::Class::UserAllow {
         return None;
     }
     let filters = shared.filters.load();
     cnames.iter().find_map(|c| {
         let c = c.as_ref();
         let hit = filters.check(c);
-        hit.blocked().then(|| filters.describe(c, &hit).map(|(r, l)| (format!("{r} via CNAME {c}"), l)))
+        (hit.blocked() && hit.class > name_class).then(|| filters.describe(c, &hit).map(|(r, l)| (format!("{r} via CNAME {c}"), l)))
     })
 }
 
@@ -547,12 +549,15 @@ async fn forward<W: TunWrite>(ctx: Rc<Ctx<W>>, key: Key, raw: Vec<u8>) {
         shared.counters.upstream_errors.fetch_add(1, Ordering::Relaxed);
         let now = crate::clock::boot_ms();
         let mut stale = false;
-        // The old answer's CNAME chain is checked as on every cache hit (an allowed name is not).
-        let allowed = shared.filters.load().check(&key.name).class.is_allow();
+        // The old answer's CNAME chain is checked as on every cache hit (by rule rank).
+        let name_class = shared.filters.load().check(&key.name).class;
         let done = answer_all(&ctx, waiters, |w| {
             let old = shared.cache.lock().get_stale_any(&key, w.q.id, FAILURE_STALE_MAX, now);
             match (old, &result) {
-                (Some((_, Some(cn))), _) if !allowed && let Some(why) = cname_blocked(&shared, &cfg, &cn[..]) => {
+                (Some((_, Some(cn))), _)
+                    if name_class != matcher::Class::UserAllow
+                        && let Some(why) = cname_blocked(&shared, &cfg, &cn[..], name_class) =>
+                {
                     (dns::blocked_response(&w.raw, &w.q, cfg.block_mode, cfg.blocked_ttl), Action::BlockedCname, why)
                 }
                 (Some((r, _)), _) => {
@@ -591,12 +596,12 @@ async fn forward<W: TunWrite>(ctx: Rc<Ctx<W>>, key: Key, raw: Vec<u8>) {
         }
     };
 
-    // CNAME cloaking: a first-party name that aliases to a blocked tracker (not checked for a
-    // name an allow rule matched).
-    let allowed = shared.filters.load().check(&key.name).class.is_allow();
+    // CNAME cloaking: a first-party name that aliases to a blocked tracker of strictly higher
+    // rule class than `name_class`.
+    let name_class = shared.filters.load().check(&key.name).class;
     if let Some(info) = &info
-        && !allowed
-        && let Some(why) = cname_blocked(&shared, &cfg, &info.cnames[..])
+        && name_class != matcher::Class::UserAllow
+        && let Some(why) = cname_blocked(&shared, &cfg, &info.cnames[..], name_class)
     {
         let done = answer_all(&ctx, waiters, |w| (dns::blocked_response(&w.raw, &w.q, cfg.block_mode, cfg.blocked_ttl), Action::BlockedCname, why.clone()));
         record_all(&shared, done, true).await;
@@ -1655,26 +1660,52 @@ mod tests {
     async fn allowed_names_skip_the_cname_check() {
         let (up, _) = fake_resolver(0).await;
         let shared = Shared::new(Config { resolve_uids: false, ..Config::default() });
-        let (lists, _) = matcher::compile(&[Source { name: "l", text: "||tracker.test^\n@@||vip.test^$important\n", user: false, allow: false }]);
-        let (user, _) = matcher::compile(&[Source { name: "u", text: "@@||shop.test^\n", user: true, allow: false }]);
+        let (lists, _) = matcher::compile(&[Source {
+            name: "l",
+            text: concat!(
+                "||tracker.test^\n",
+                "||imp-tracker.test^$important\n",
+                "@@||vip.test^$important\n",
+                "@@||allow-plain.test^\n",
+                "@@||allow-vs-imp.test^\n",
+                "@@||vip-vs-user.test^$important\n",
+            ),
+            user: false,
+            allow: false,
+        }]);
+        let (user, _) = matcher::compile(&[Source { name: "u", text: "@@||shop.test^\n||user-tracker.test^\n", user: true, allow: false }]);
         shared.set_filters(Filters { lists: Table::from_bytes(lists).unwrap(), user: Table::from_bytes(user).unwrap() });
         shared.set_network(vec![up], true, false, 1);
-        for name in ["shop.test", "vip.test", "plain.test"] {
+        let cases = [
+            ("shop.test", "x.tracker.test"),
+            ("vip.test", "x.tracker.test"),
+            ("plain.test", "x.tracker.test"),
+            ("allow-plain.test", "x.tracker.test"),
+            ("allow-vs-imp.test", "x.imp-tracker.test"),
+            ("vip-vs-user.test", "x.user-tracker.test"),
+            ("allow-vs-user.test", "x.user-tracker.test"),
+        ];
+        for (name, target) in cases {
             let raw = dns::build_query(1, name, dns::TYPE_A);
             let q = dns::parse_query(&raw).unwrap();
             let mut r = dns::blocked_response(&raw, &q, dns::BlockMode::NullIp, 300);
             let l = r.len();
             r[l - 15..l - 11].copy_from_slice(&[1, 2, 3, 4]);
             let mut info = dns::inspect(&r).unwrap();
-            info.cnames = vec!["x.tracker.test".into()];
+            info.cnames = vec![target.into()];
             let key = Key { name: name.into(), qtype: dns::TYPE_A, qclass: dns::CLASS_IN, do_bit: false };
             assert!(shared.cache.lock().insert(key, &r, &info));
         }
-        let got = run_loop(shared, vec![query_packet(1, "shop.test", 53), query_packet(2, "vip.test", 53), query_packet(3, "plain.test", 53)], 3).await;
+        let queries: Vec<_> = cases.iter().enumerate().map(|(i, (name, _))| query_packet(i as u16 + 1, name, 53)).collect();
+        let got = run_loop(shared, queries, cases.len()).await;
         let addr = |r: &Vec<u8>| dns::inspect(r).unwrap().addrs[0].to_string();
-        assert_eq!(addr(&got[0]), "1.2.3.4", "user allow");
-        assert_eq!(addr(&got[1]), "1.2.3.4", "important allow");
+        assert_eq!(addr(&got[0]), "1.2.3.4", "user allow beats list block");
+        assert_eq!(addr(&got[1]), "1.2.3.4", "important allow beats list block");
         assert_eq!(addr(&got[2]), "0.0.0.0", "no allow: CNAME cloaking blocked");
+        assert_eq!(addr(&got[3]), "1.2.3.4", "plain allow beats plain block");
+        assert_eq!(addr(&got[4]), "0.0.0.0", "important block beats plain allow");
+        assert_eq!(addr(&got[5]), "0.0.0.0", "user block beats important allow");
+        assert_eq!(addr(&got[6]), "0.0.0.0", "user block beats missing allow");
     }
 
     /// An upstream SERVFAIL is covered by an expired answer when there is one.
