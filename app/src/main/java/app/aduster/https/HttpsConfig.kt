@@ -180,24 +180,80 @@ object HttpsConfig {
         s = s.removePrefix("*.").trimStart('.').trimEnd('.').lowercase()
         // A name in its own script ("münchen.de") in the ASCII form DNS and the engine use, as Sites takes it.
         if (s.any { it.code > 0x7F }) s = app.aduster.filters.UserRules.idnToAscii(s)?.lowercase() ?: return null
-        return s.takeIf { it.isNotEmpty() && (HOST.matches(it) || isIpv6(it)) }
+        if (s.isEmpty()) return null
+        if (HOST.matches(s)) return s
+        return canonicalIpv6(s)
     }
 
     /** Whether [s] is an IPv6 address literal (`2001:db8::1`, `::ffff:192.0.2.1`), read without any lookup. */
-    fun isIpv6(s: String): Boolean {
+    fun isIpv6(s: String): Boolean = canonicalIpv6(s.lowercase()) != null
+
+    /** Canonicalizes an IPv6 address literal per RFC 5952 without any lookup, or returns null. */
+    private fun canonicalIpv6(s: String): String? {
         val halves = s.split("::")
-        if (s.count { it == ':' } < 2 || halves.size > 2) return false
-        val groups = halves.flatMap { half -> if (half.isEmpty()) emptyList() else half.split(':') }
-        var words = 0
-        for ((i, g) in groups.withIndex()) {
-            words += when {
-                // An IPv4 part only as the last 32 bits, never before `::`.
-                i == groups.lastIndex && '.' in g && s.endsWith(g) -> if (V4.matches(g) && g.split('.').all { it.toInt() <= 255 }) 2 else return false
-                g.length in 1..4 && g.all { it.isDigit() || it in 'a'..'f' } -> 1
-                else -> return false
+        if (s.count { it == ':' } < 2 || halves.size > 2) return null
+        fun parseHalf(half: String, allowV4: Boolean): List<Int>? {
+            if (half.isEmpty()) return emptyList()
+            val parts = half.split(':')
+            val out = ArrayList<Int>(parts.size + 1)
+            for ((i, g) in parts.withIndex()) {
+                if (allowV4 && i == parts.lastIndex && '.' in g) {
+                    if (!V4.matches(g)) return null
+                    val octets = g.split('.')
+                    if (octets.any { (it.length > 1 && it.startsWith('0')) || it.toInt() > 255 }) return null
+                    out.add((octets[0].toInt() shl 8) or octets[1].toInt())
+                    out.add((octets[2].toInt() shl 8) or octets[3].toInt())
+                } else if (g.length in 1..4 && g.all { it.isDigit() || it in 'a'..'f' }) {
+                    out.add(g.toInt(16))
+                } else {
+                    return null
+                }
+            }
+            return out
+        }
+        val left = parseHalf(halves[0], halves.size == 1) ?: return null
+        val right = if (halves.size == 2) parseHalf(halves[1], true) ?: return null else emptyList()
+        val segs = IntArray(8)
+        if (halves.size == 2) {
+            if (left.size + right.size >= 8) return null
+            for (i in left.indices) segs[i] = left[i]
+            val off = 8 - right.size
+            for (i in right.indices) segs[off + i] = right[i]
+        } else {
+            if (left.size != 8) return null
+            for (i in 0 until 8) segs[i] = left[i]
+        }
+        if (segs[0] == 0 && segs[1] == 0 && segs[2] == 0 && segs[3] == 0 && segs[4] == 0 && segs[5] == 0xffff) {
+            return "::ffff:${segs[6] shr 8}.${segs[6] and 0xff}.${segs[7] shr 8}.${segs[7] and 0xff}"
+        }
+        var bestStart = -1
+        var bestLen = 1
+        var curStart = -1
+        for (i in 0 until 8) {
+            if (segs[i] == 0) {
+                if (curStart < 0) curStart = i
+                val len = i - curStart + 1
+                if (len > bestLen) {
+                    bestLen = len
+                    bestStart = curStart
+                }
+            } else {
+                curStart = -1
             }
         }
-        return if (halves.size == 2) words < 8 else words == 8
+        val sb = StringBuilder()
+        var i = 0
+        while (i < 8) {
+            if (i == bestStart) {
+                sb.append("::")
+                i += bestLen
+                continue
+            }
+            if (i > 0 && i != bestStart + bestLen) sb.append(':')
+            sb.append(segs[i].toString(16))
+            i++
+        }
+        return sb.toString()
     }
 
     private val V4 = Regex("""^[0-9]{1,3}(\.[0-9]{1,3}){3}$""")
@@ -206,12 +262,19 @@ object HttpsConfig {
     fun invalidExclusionLines(text: String): List<Int> =
         text.lines().mapIndexedNotNull { i, l -> if (!isComment(l) && exclusionHost(l) == null) i + 1 else null }
 
-    /** Adds [host] to the user's never-decrypt list once (case-insensitive). */
-    fun withNeverDecrypt(exclusions: String, host: String): String =
-        if (exclusions.lines().any { it.trim().equals(host, ignoreCase = true) }) exclusions.trim()
-        else (exclusions.trim() + "\n" + host).trim()
+    private fun sameExclusionLine(line: String, target: String): Boolean =
+        !isComment(line) && (exclusionHost(line) ?: line.trim().lowercase()) == target
 
-    /** Removes [host] from the user's never-decrypt list (case-insensitive, for Undo). */
-    fun withoutNeverDecrypt(exclusions: String, host: String): String =
-        exclusions.lines().filterNot { it.trim().equals(host, ignoreCase = true) }.joinToString("\n").trim()
+    /** Adds [host] to the user's never-decrypt list once (canonicalized, case-insensitive). */
+    fun withNeverDecrypt(exclusions: String, host: String): String {
+        val target = exclusionHost(host) ?: host.trim().lowercase()
+        return if (exclusions.lines().any { sameExclusionLine(it, target) }) exclusions.trim()
+        else (exclusions.trim() + "\n" + target).trim()
+    }
+
+    /** Removes [host] from the user's never-decrypt list (canonicalized, case-insensitive, for Undo). */
+    fun withoutNeverDecrypt(exclusions: String, host: String): String {
+        val target = exclusionHost(host) ?: host.trim().lowercase()
+        return exclusions.lines().filterNot { sameExclusionLine(it, target) }.joinToString("\n").trim()
+    }
 }

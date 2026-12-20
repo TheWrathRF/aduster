@@ -29,4 +29,13 @@ class HttpsConfigTest {
         // A list read with no event meanwhile is kept.
         assertEquals(after, HttpsConfig.browsers { error("read again") })
     }
+
+    @Test
+    fun ipv6ExclusionsCanonicalizeConsistently() {
+        assertEquals("2001:db8::1", HttpsConfig.exclusionHost("2001:0db8:0000:0000::1"))
+        assertEquals("2001:db8::1", HttpsConfig.exclusionHost("[2001:0DB8::0001]:8443"))
+        assertEquals("2001:0db8::1", HttpsConfig.withNeverDecrypt("2001:0db8::1", "2001:db8::1"))
+        assertEquals("", HttpsConfig.withoutNeverDecrypt("2001:0db8::1", "2001:db8::1"))
+        assertEquals("! 2001:db8::1", HttpsConfig.withoutNeverDecrypt("! 2001:db8::1\n2001:0db8::1", "2001:db8::1"))
+    }
 }

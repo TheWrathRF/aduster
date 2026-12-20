@@ -1252,7 +1252,16 @@ class UiLogicTest {
         assertNull(h("::ffff:999.0.2.1"))
         assertNull("an IPv4 part only at the end", h("1.2.3.4::"))
         assertNull(h("fe80:1.2.3.4::"))
-        assertEquals("64:ff9b::192.0.2.1", h("64:ff9b::192.0.2.1"))
+        assertEquals("64:ff9b::c000:201", h("64:ff9b::192.0.2.1"))
+        assertEquals("2001:db8::1", h("2001:0db8:0000:0000::1"))
+        assertEquals("2001:db8::1", h("https://[2001:0DB8:0:0:0:0:0:1]/"))
+        assertEquals("2001:db8:0:1::1", h("2001:db8:0:1:0:0:0:1"))
+        assertEquals("2001:db8::1:0:0:1", h("2001:db8:0:0:1:0:0:1"))
+        assertEquals("2001:db8:0:1:1:1:1:1", h("2001:db8:0:1:1:1:1:1"))
+        assertEquals("::ffff:192.0.2.1", h("::ffff:c000:0201"))
+        assertEquals("::1", h("0:0:0:0:0:0:0:1"))
+        assertEquals("::", h("0:0:0:0:0:0:0:0"))
+        assertNull("leading zero in IPv4 octet", h("::ffff:01.02.03.04"))
         // A backslash ends the address's host part, as in the browser: the site is the one before it.
         assertEquals("good.example", h("https://good.example\\:@other.example/"))
     }
