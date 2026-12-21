@@ -202,6 +202,13 @@ async fn lookup(shared: &Arc<Shared>, name: &str, qtype: u16, fresh: bool, aband
     }
 }
 
+/// At most this many stale cache entries refreshed in the background at once on the proxy path.
+pub(crate) const MAX_BG_REFRESHES: usize = 128;
+/// At most this many distinct lookups in flight per answer generation in `shared.lookups`.
+pub(crate) const MAX_LOOKUPS: usize = 512;
+/// At most this many callers waiting on one coalesced lookup in `shared.lookups`.
+pub(crate) const MAX_COALESCE_WAITERS: usize = 64;
+
 /// Joining the upstream query for a name, or making it (see [`coalesce`]).
 pub(crate) enum Coalesce {
     /// Another one is in flight: its answer comes here.
@@ -209,11 +216,13 @@ pub(crate) enum Coalesce {
     /// This one makes it; whatever happens to it (even if it is dropped), the waiters are
     /// released.
     Lead(Lead),
+    /// Too many lookups or waiters in flight at once.
+    Overload,
 }
 
 pub(crate) struct Lead {
     shared: Arc<Shared>,
-    key: Key,
+    key: (Key, u64),
     result: Option<Result<Vec<u8>, String>>,
 }
 
@@ -241,27 +250,32 @@ impl Drop for Lead {
     }
 }
 
-/// One upstream query per name and type at a time, for the HTTPS filter's lookups and the
-/// tunnel's queries alike: parallel lookups of the same name (a page opening several connections
-/// to a new host, an app asking it at the same moment) wait for the first one.
-pub(crate) fn coalesce(shared: &Arc<Shared>, key: &Key) -> Coalesce {
+/// One upstream query per name, type, and answer generation at a time, for the HTTPS filter's
+/// lookups and the tunnel's queries alike: parallel lookups of the same name on the same
+/// generation wait for the first one, while post-change lookups start fresh.
+pub(crate) fn coalesce(shared: &Arc<Shared>, key: &Key, answer_gen: u64) -> Coalesce {
     let mut m = shared.lookups.lock();
-    match m.get_mut(key) {
-        Some(waiters) => {
-            let (tx, rx) = tokio::sync::oneshot::channel();
-            waiters.push(tx);
-            Coalesce::Wait(rx)
+    let k = (key.clone(), answer_gen);
+    if let Some(waiters) = m.get_mut(&k) {
+        if waiters.len() >= MAX_COALESCE_WAITERS {
+            return Coalesce::Overload;
         }
-        None => {
-            m.insert(key.clone(), Vec::new());
-            Coalesce::Lead(Lead { shared: shared.clone(), key: key.clone(), result: None })
-        }
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        waiters.push(tx);
+        return Coalesce::Wait(rx);
     }
+    let same_gen = m.keys().filter(|(_, g)| *g == answer_gen).count();
+    if same_gen >= MAX_LOOKUPS || m.len() >= MAX_LOOKUPS * 2 {
+        return Coalesce::Overload;
+    }
+    m.insert(k.clone(), Vec::new());
+    Coalesce::Lead(Lead { shared: shared.clone(), key: k, result: None })
 }
 
 /// `waited`: whether the caller still wants the answer (see [`Shared::upstream_exchange`]).
 async fn shared_exchange(shared: &Arc<Shared>, key: &Key, waited: &(dyn Fn() -> bool + Sync)) -> io::Result<Vec<u8>> {
-    match coalesce(shared, key) {
+    let asked_on = shared.answer_generation.load(Ordering::Acquire);
+    match coalesce(shared, key, asked_on) {
         Coalesce::Wait(rx) => match rx.await {
             // An app's query this joined got its server's SERVFAIL/REFUSED: a failure here too,
             // so an expired answer is used, as `exchange` does, instead of "no address" at once.
@@ -273,17 +287,20 @@ async fn shared_exchange(shared: &Arc<Shared>, key: &Key, waited: &(dyn Fn() -> 
             Err(_) => Err(io::Error::other("lookup abandoned")),
         },
         Coalesce::Lead(mut lead) => {
-            let r = exchange(shared, key, || waited() || lead.joined()).await;
+            let r = exchange(shared, key, asked_on, || waited() || lead.joined()).await;
             lead.done(&r);
             r
+        }
+        Coalesce::Overload => {
+            shared.counters.overload.fetch_add(1, Ordering::Relaxed);
+            Err(io::Error::other("too many lookups in flight"))
         }
     }
 }
 
 /// One upstream query; the answer goes into the shared cache.
-async fn exchange(shared: &Arc<Shared>, key: &Key, waited: impl Fn() -> bool) -> io::Result<Vec<u8>> {
+async fn exchange(shared: &Arc<Shared>, key: &Key, asked_on: u64, waited: impl Fn() -> bool) -> io::Result<Vec<u8>> {
     let q = dns::build_query(upstream::rand_u16(), &key.name, key.qtype);
-    let asked_on = shared.answer_generation.load(std::sync::atomic::Ordering::Acquire);
     let r = shared.upstream_exchange(&q, waited).await?;
     // The server could not answer now: a failure, so an expired answer is used instead (passed
     // on, a SERVFAIL would read as "no address" though a recent answer is at hand).
@@ -297,8 +314,11 @@ async fn exchange(shared: &Arc<Shared>, key: &Key, waited: impl Fn() -> bool) ->
 }
 
 fn refresh_in_background(shared: &Arc<Shared>, key: Key) {
-    if !shared.refreshing.lock().insert(key.clone()) {
-        return;
+    {
+        let mut r = shared.refreshing.lock();
+        if r.len() >= MAX_BG_REFRESHES || !r.insert(key.clone()) {
+            return;
+        }
     }
     // The name leaves the set whatever happens to the task: left there by a runtime stopping
     // mid-refresh, the name would never be refreshed in the background again.
@@ -576,5 +596,103 @@ mod tests {
         let events: Vec<String> = h["events"].as_array().unwrap().iter().map(|e| format!("{} {} {}", e["k"], e["host"], e["ms"])).collect();
         assert!(events.iter().all(|e| !e.contains("noaaaa.test")), "{events:?}");
         assert!(h["counts"]["dns_failed"].as_u64().unwrap_or(0) >= 1, "counted: {}", h["counts"]);
+    }
+
+    /// A burst of stale proxy lookups serves every expired answer at once while keeping
+    /// concurrent background refreshes under [`MAX_BG_REFRESHES`].
+    #[tokio::test]
+    async fn proxy_background_refreshes_are_bounded() {
+        let server = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let addr = server.local_addr().unwrap();
+        let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let s = server.clone();
+        let a = asked.clone();
+        tokio::spawn(async move {
+            let mut buf = [0u8; 512];
+            loop {
+                let Ok((n, from)) = s.recv_from(&mut buf).await else { break };
+                a.fetch_add(1, Ordering::SeqCst);
+                let pkt = buf[..n].to_vec();
+                let s2 = s.clone();
+                tokio::spawn(async move {
+                    tokio::time::sleep(std::time::Duration::from_millis(2000)).await;
+                    let q = dns::parse_query(&pkt).unwrap();
+                    let mut r = dns::blocked_response(&pkt, &q, dns::BlockMode::NullIp, 60);
+                    let l = r.len();
+                    let at = if q.edns { l - 11 - 4 } else { l - 4 };
+                    r[at..at + 4].copy_from_slice(&[9, 9, 9, 9]);
+                    let _ = s2.send_to(&r, from).await;
+                });
+            }
+        });
+        let shared = Shared::new(Config::default());
+        shared.set_network(vec![addr], true, false, 1);
+        let n = MAX_LOOKUPS + 100;
+        for i in 0..n {
+            let name = format!("stale{i}.test");
+            let raw = dns::build_query(1, &name, dns::TYPE_A);
+            let q = dns::parse_query(&raw).unwrap();
+            let mut r = dns::blocked_response(&raw, &q, dns::BlockMode::NullIp, 1);
+            let l = r.len();
+            let at = if q.edns { l - 11 - 4 } else { l - 4 };
+            r[at..at + 4].copy_from_slice(&[1, 2, 3, 4]);
+            let key = Key { name: name.into(), qtype: dns::TYPE_A, qclass: dns::CLASS_IN, do_bit: false };
+            shared.cache.lock().insert(key, &r, &dns::inspect(&r).unwrap());
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+        let mut tasks = Vec::with_capacity(n);
+        for i in 0..n {
+            let sh = shared.clone();
+            tasks.push(tokio::spawn(async move { resolve_with(&sh, &format!("stale{i}.test"), false).await }));
+        }
+        for t in tasks {
+            let res = t.await.unwrap().unwrap();
+            assert_eq!(res.addrs, vec!["1.2.3.4".parse::<IpAddr>().unwrap()]);
+        }
+        for _ in 0..30 {
+            if asked.load(Ordering::SeqCst) >= MAX_BG_REFRESHES {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        let peak = asked.load(Ordering::SeqCst);
+        assert!(peak > 0 && peak <= MAX_BG_REFRESHES, "peak background refreshes {peak} exceeded {MAX_BG_REFRESHES}");
+    }
+
+    /// `coalesce` caps waiters per lookup and active keys per generation, while a newer
+    /// generation is not blocked by draining pre-change lookups.
+    #[test]
+    fn coalesce_caps_waiters_and_keys() {
+        let shared = Shared::new(Config::default());
+        let k = Key { name: "one.test".into(), qtype: dns::TYPE_A, qclass: dns::CLASS_IN, do_bit: false };
+        let lead = match coalesce(&shared, &k, 1) {
+            Coalesce::Lead(l) => l,
+            _ => panic!("expected Lead"),
+        };
+        let mut waiters = Vec::new();
+        for _ in 0..MAX_COALESCE_WAITERS {
+            match coalesce(&shared, &k, 1) {
+                Coalesce::Wait(rx) => waiters.push(rx),
+                _ => panic!("expected Wait within cap"),
+            }
+        }
+        assert!(matches!(coalesce(&shared, &k, 1), Coalesce::Overload), "waiter past cap must overload");
+        drop(lead);
+        drop(waiters);
+
+        let mut leads = Vec::new();
+        for i in 0..MAX_LOOKUPS {
+            let ki = Key { name: format!("k{i}.test").into(), qtype: dns::TYPE_A, qclass: dns::CLASS_IN, do_bit: false };
+            match coalesce(&shared, &ki, 1) {
+                Coalesce::Lead(l) => leads.push(l),
+                _ => panic!("expected Lead {i}"),
+            }
+        }
+        let extra = Key { name: "extra.test".into(), qtype: dns::TYPE_A, qclass: dns::CLASS_IN, do_bit: false };
+        assert!(matches!(coalesce(&shared, &extra, 1), Coalesce::Overload), "key past cap on same gen must overload");
+        // Newer generation is not starved by draining old-generation keys.
+        assert!(matches!(coalesce(&shared, &extra, 2), Coalesce::Lead(_)), "new generation should lead");
+        drop(leads);
     }
 }

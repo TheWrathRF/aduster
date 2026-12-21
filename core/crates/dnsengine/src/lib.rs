@@ -191,9 +191,10 @@ pub struct Shared {
     public_seen: Mutex<PublicSeen>,
     /// The screen, as the app last reported it (unknown until it reports it coming on).
     screen: AtomicU8,
-    /// In-flight lookups of the proxy path, so parallel connections to one new name share a
-    /// single upstream query.
-    pub(crate) lookups: Mutex<std::collections::HashMap<cache::Key, Waiters>>,
+    /// In-flight lookups of the proxy path, keyed by name/type and answer generation so parallel
+    /// connections on the same network generation share one upstream query without joining a
+    /// pre-change lookup.
+    pub(crate) lookups: Mutex<std::collections::HashMap<(cache::Key, u64), Waiters>>,
     /// The minute each (host, action, app, page) of the proxy was last logged (see
     /// [`Shared::record`]), by a keyed 64-bit hash of the four: a lookup copies no text.
     log_seen: Mutex<LruCache<u64, u64>>,
@@ -618,6 +619,11 @@ impl Shared {
             // name the new network calls its own (a campus name answered at home must not be
             // served from the cache on campus without asking the network).
             let mut c = self.cache.lock();
+            // A resolver list change on the same network also invalidates in-flight answers from
+            // the replaced resolver without disturbing `net_generation` or open proxy connections.
+            if servers_changed && !new_net {
+                self.answer_generation.fetch_add(1, Ordering::AcqRel);
+            }
             c.evict_local();
             if matches!(**self.upstream.load(), upstream::Upstream::System) {
                 c.mark_stale();
@@ -2262,5 +2268,29 @@ mod tests {
         let report = s.report_health_json(32).to_string();
         assert!(!report.contains("myphone-abc123"), "exported problems leaked custom hostname: {report}");
         assert!(report.contains("*.nextdns.io"), "expected redacted domain in report: {report}");
+    }
+
+    /// Changing resolvers on the same network handle bumps `answer_generation` without touching
+    /// `net_generation`, so in-flight answers from the replaced resolver are not kept in cache.
+    #[test]
+    fn same_network_resolver_change_rejects_prior_answers() {
+        let s = Shared::new(Config::default());
+        s.set_network(vec!["192.0.2.53:53".parse().unwrap()], true, false, 1);
+        let net_gen = s.net_generation.load(Ordering::Acquire);
+        let asked_on = s.answer_generation.load(Ordering::Acquire);
+        s.set_network(vec!["198.51.100.53:53".parse().unwrap()], true, false, 1);
+        assert_eq!(s.net_generation.load(Ordering::Acquire), net_gen, "same handle must not bump net_generation");
+        assert!(s.answer_generation.load(Ordering::Acquire) > asked_on, "resolver change must bump answer_generation");
+        let raw = dns::build_query(1, "stale-resolver.example", dns::TYPE_A);
+        let q = dns::parse_query(&raw).unwrap();
+        let mut resp = dns::blocked_response(&raw, &q, dns::BlockMode::NullIp, 300);
+        let l = resp.len();
+        let at = if q.edns { l - 11 - 4 } else { l - 4 };
+        resp[at..at + 4].copy_from_slice(&[203, 0, 113, 9]);
+        let info = dns::inspect(&resp).unwrap();
+        let key = cache::Key { name: "stale-resolver.example".into(), qtype: dns::TYPE_A, qclass: dns::CLASS_IN, do_bit: false };
+        s.keep_answer(asked_on, &key, &resp, &info);
+        assert!(matches!(s.cache.lock().get(&key, 2, false, clock::boot_ms()), cache::Lookup::Miss));
+        assert!(!s.saw_public_recently("stale-resolver.example"));
     }
 }

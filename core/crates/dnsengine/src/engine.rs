@@ -501,7 +501,7 @@ async fn forward<W: TunWrite>(ctx: Rc<Ctx<W>>, key: Key, raw: Vec<u8>) {
     // this name is joined, and one made here is joined by it.
     // `kept`: the answer's facts, when it was kept (cached, noted) before the lookups that joined
     // this one were released.
-    let (result, kept) = match crate::resolve::coalesce(&shared, &key) {
+    let (result, kept) = match crate::resolve::coalesce(&shared, &key, asked_on) {
         crate::resolve::Coalesce::Wait(rx) => (
             match rx.await {
                 Ok(Ok(r)) => Ok(r),
@@ -526,6 +526,10 @@ async fn forward<W: TunWrite>(ctx: Rc<Ctx<W>>, key: Key, raw: Vec<u8>) {
             }
             lead.done(&r);
             (r, kept)
+        }
+        crate::resolve::Coalesce::Overload => {
+            shared.counters.overload.fetch_add(1, Ordering::Relaxed);
+            (Err(std::io::Error::other("too many lookups in flight")), None)
         }
     };
     let waiters = ctx.inflight.borrow_mut().remove(&key).unwrap_or_default();
@@ -581,20 +585,10 @@ async fn forward<W: TunWrite>(ctx: Rc<Ctx<W>>, key: Key, raw: Vec<u8>) {
         return;
     }
     let Ok(resp) = result else { return };
-    // Cached before the CNAME check: an answer aliasing a blocked tracker is then answered
-    // (blocked) from the cache next time instead of being asked upstream again; every cache
-    // hit is checked against the current rules.
-    let info = match kept {
-        Some(info) => Some(info),
-        None => {
-            let info = dns::inspect(&resp);
-            if let Some(info) = &info {
-                // As the HTTPS filter's own lookups do: it may join this one (the rebinding guard).
-                shared.keep_answer(asked_on, &key, &resp, info);
-            }
-            info
-        }
-    };
+    // The leader already called `keep_answer` under its own `asked_on` before releasing waiters;
+    // a waiter only inspects `resp` for the CNAME check and never re-caches under a newer
+    // generation.
+    let info = kept.or_else(|| dns::inspect(&resp));
 
     // CNAME cloaking: a first-party name that aliases to a blocked tracker of strictly higher
     // rule class than `name_class`.
@@ -1076,7 +1070,10 @@ mod tests {
         // The resolver has the query: the app's lookup leads, and the filter's joins it.
         asked.notified().await;
         let key = Key { name: "both.test".into(), qtype: dns::TYPE_A, qclass: dns::CLASS_IN, do_bit: false };
-        let crate::resolve::Coalesce::Wait(mut joined) = crate::resolve::coalesce(&shared, &key) else { panic!("the app's lookup was not in flight") };
+        let answer_gen = shared.answer_generation.load(Ordering::Acquire);
+        let crate::resolve::Coalesce::Wait(mut joined) = crate::resolve::coalesce(&shared, &key, answer_gen) else {
+            panic!("the app's lookup was not in flight")
+        };
         let shut = shared.cache.lock();
         go.notify_one();
         let early = tokio::time::timeout(Duration::from_millis(300), &mut joined).await;
@@ -1897,6 +1894,68 @@ mod tests {
         assert_eq!(dns::inspect(&got[0]).unwrap().addrs[0].to_string(), "1.2.3.4");
         assert_eq!(proxy.await.unwrap().unwrap()[0].to_string(), "1.2.3.4");
         assert_eq!(hits.load(Ordering::SeqCst), 1, "one upstream query for both paths");
+    }
+
+    /// A post-change app query does not join a pre-change proxy lookup across an answer-generation
+    /// bump, and the old lookup finishing with a public IP neither overwrites the new network's
+    /// cache nor marks the name as publicly seen on the new network.
+    #[tokio::test]
+    async fn post_change_app_query_does_not_join_or_cache_pre_change_lookup() {
+        let old_srv = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let old_addr = old_srv.local_addr().unwrap();
+        let old_asked = Arc::new(Notify::new());
+        let old_go = Arc::new(Notify::new());
+        {
+            let (srv, asked, go) = (old_srv.clone(), old_asked.clone(), old_go.clone());
+            tokio::spawn(async move {
+                let mut buf = [0u8; 512];
+                let (n, from) = srv.recv_from(&mut buf).await.unwrap();
+                asked.notify_one();
+                go.notified().await;
+                let q = dns::parse_query(&buf[..n]).unwrap();
+                let mut r = dns::blocked_response(&buf[..n], &q, dns::BlockMode::NullIp, 300);
+                let l = r.len();
+                let at = if q.edns { l - 11 - 4 } else { l - 4 };
+                r[at..at + 4].copy_from_slice(&[203, 0, 113, 5]);
+                let _ = srv.send_to(&r, from).await;
+            });
+        }
+        let new_srv = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let new_addr = new_srv.local_addr().unwrap();
+        {
+            let srv = new_srv.clone();
+            tokio::spawn(async move {
+                let mut buf = [0u8; 512];
+                loop {
+                    let Ok((n, from)) = srv.recv_from(&mut buf).await else { break };
+                    let q = dns::parse_query(&buf[..n]).unwrap();
+                    let r = dns::error_response(&buf[..n], &q, dns::RCODE_SERVFAIL);
+                    let _ = srv.send_to(&r, from).await;
+                }
+            });
+        }
+
+        let shared = Shared::new(Config::default());
+        shared.set_network(vec![old_addr], true, false, 1);
+        let s2 = shared.clone();
+        let proxy = tokio::spawn(async move { crate::resolve_with(&s2, "rebind.test", false).await });
+        old_asked.notified().await;
+
+        // Switch resolvers on the same handle (bumps answer_generation without tearing down the
+        // pre-change UDP exchange) while the proxy lookup is still waiting on the old resolver.
+        shared.set_network(vec![new_addr], true, false, 1);
+        let got = run_loop(shared.clone(), vec![query_packet(1, "rebind.test", 53)], 1).await;
+        assert_eq!(dns::inspect(&got[0]).unwrap().rcode, dns::RCODE_SERVFAIL, "app query should ask new resolver, not wait on old lookup");
+
+        old_go.notify_one();
+        let old_res = proxy.await.unwrap().unwrap();
+        assert_eq!(old_res.addrs[0].to_string(), "203.0.113.5");
+        let key = Key { name: "rebind.test".into(), qtype: dns::TYPE_A, qclass: dns::CLASS_IN, do_bit: false };
+        assert!(
+            matches!(shared.cache.lock().get(&key, 2, false, crate::clock::boot_ms()), Lookup::Miss),
+            "pre-change answer must not populate new network cache"
+        );
+        assert!(!shared.saw_public_recently("rebind.test"), "pre-change public answer must not poison new network public_seen");
     }
 
     /// An unreachable upstream with nothing cached: SERVFAIL, recorded once. The loop stops on
