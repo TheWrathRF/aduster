@@ -5,11 +5,11 @@
     android:width="24dp"
     android:height="24dp"
     android:alpha="0.45"
-    android:viewportWidth="60"
-    android:viewportHeight="60">
+    android:viewportWidth="68"
+    android:viewportHeight="68">
     <group
-        android:translateX="-18"
-        android:translateY="-26.25">
+        android:translateX="-17.5"
+        android:translateY="-23">
         <group>
             <clip-path android:pathData="M0,0h108v54h-108z" />
             <path

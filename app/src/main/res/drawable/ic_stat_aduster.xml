@@ -1,14 +1,17 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- Status bar / notification / tile icon: the full "a" mark with its filter bar, glyph centred in
-     a 60-unit square so it fills the 24 dp icon like the system's own. -->
+<!-- Status bar / notification / tile icon: the full "a" mark with its filter bar in a 68-unit
+     square: 20 dp of the 24 dp icon, the area Android's own status icons use (in a 60-unit square
+     it filled 94 % and stood taller than the clock's digits). Android also draws this icon inside
+     a circle in the notification, so the glyph has the launcher icon's placement, its point
+     (51.5, 57) on the centre: box-centred, its stem crowded the circle's right edge. -->
 <vector xmlns:android="http://schemas.android.com/apk/res/android"
     android:width="24dp"
     android:height="24dp"
-    android:viewportWidth="60"
-    android:viewportHeight="60">
+    android:viewportWidth="68"
+    android:viewportHeight="68">
     <group
-        android:translateX="-18"
-        android:translateY="-26.25">
+        android:translateX="-17.5"
+        android:translateY="-23">
         <group>
             <clip-path android:pathData="M0,0h108v54h-108z" />
             <path

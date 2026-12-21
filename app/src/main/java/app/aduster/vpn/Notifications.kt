@@ -71,8 +71,12 @@ object Notifications {
         PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
     )
 
-    /** Signal Teal, the app's accent and its colour for "active" (fixed, not the wallpaper's). */
-    private const val ACCENT = 0xFF5ED4C7.toInt()
+    /**
+     * Graphite, the launcher icon's tile: the circle Android draws behind the small icon, so the
+     * notification shows the mark as the launcher does (fixed, not the wallpaper's). Signal Teal
+     * there made the one coloured logo left after the mark went monochrome.
+     */
+    private const val MARK = 0xFF0E0F13.toInt()
 
     /**
      * The protection card. [pausedUntil]: 0 = filtering, [Long.MAX_VALUE] = paused until Resume,
@@ -85,7 +89,7 @@ object Notifications {
             pausedUntil == Long.MAX_VALUE -> ctx.getString(R.string.notif_paused_text)
             else -> ctx.getString(R.string.notif_paused_until, hm(pausedUntil))
         }
-        val color = if (paused) AMBER else ACCENT
+        val color = if (paused) AMBER else MARK
         val primary = if (paused) {
             action(ctx, R.drawable.ic_stat_play, R.string.notif_resume, AdusterVpnService.ACTION_RESUME, RC_RESUME)
         } else {
@@ -159,7 +163,7 @@ object Notifications {
     fun showRevoked(ctx: Context) {
         val n = Notification.Builder(ctx, CH_STATUS)
             .setSmallIcon(R.drawable.ic_stat_aduster)
-            .setColor(ACCENT)
+            .setColor(MARK)
             .setContentTitle(ctx.getString(R.string.notif_revoked_title))
             .setContentText(ctx.getString(R.string.notif_revoked_text))
             .setStyle(Notification.BigTextStyle().bigText(ctx.getString(R.string.notif_revoked_text)))

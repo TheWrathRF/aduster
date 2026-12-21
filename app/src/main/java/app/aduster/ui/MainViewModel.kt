@@ -47,6 +47,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.yield
 import app.aduster.settings.coreKey
 import app.aduster.settings.trySave
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
@@ -173,18 +174,46 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
      */
     private val _caInstalled = MutableStateFlow<Boolean?>(if (HttpsConfig.available) null else false)
     val caInstalled: StateFlow<Boolean?> = _caInstalled
+    private val caRefreshRunning = AtomicBoolean(false)
+    private val caRefreshQueued = AtomicBoolean(false)
+
+    /**
+     * Unsaved editor drafts too large for Android's saved-state Bundle (> 100,000 chars), kept
+     * in memory across configuration changes (`isChangingConfigurations`) and cleared on normal exit.
+     */
+    private val retainedDrafts = HashMap<String, app.aduster.ui.filters.EditorDraft>()
+
+    internal fun retainDraft(key: String, draft: app.aduster.ui.filters.EditorDraft?) {
+        if (draft != null) retainedDrafts[key] = draft else retainedDrafts.remove(key)
+    }
+
+    internal fun takeRetainedDraft(key: String): app.aduster.ui.filters.EditorDraft? = retainedDrafts.remove(key)
 
     fun refreshCaInstalled() {
         if (!HttpsConfig.available) {
             _caInstalled.value = false
             return
         }
+        // Coalesce overlapping resumes into one in-flight KeyStore scan plus at most one follow-up.
+        caRefreshQueued.set(true)
+        drainCaRefresh()
+    }
+
+    private fun drainCaRefresh() {
+        if (!caRefreshRunning.compareAndSet(false, true)) return
         viewModelScope.launch(Dispatchers.IO) {
-            val was = _caInstalled.value
-            val now = CaManager.isInstalled(ctx)
-            _caInstalled.value = now
-            // Just installed while returning from Settings: tell :core at once.
-            if (now && was == false) notifyCore()
+            try {
+                while (caRefreshQueued.getAndSet(false)) {
+                    val was = _caInstalled.value
+                    val now = CaManager.isInstalled(ctx)
+                    _caInstalled.value = now
+                    // Just installed while returning from Settings: tell :core at once.
+                    if (now && was == false) notifyCore()
+                }
+            } finally {
+                caRefreshRunning.set(false)
+                if (caRefreshQueued.get()) drainCaRefresh()
+            }
         }
     }
 

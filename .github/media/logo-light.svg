@@ -4,10 +4,10 @@
     <clipPath id="bot"><rect x="0" y="62" width="108" height="46"/></clipPath>
   </defs>
   <rect x="2" y="2" width="104" height="104" rx="24" fill="#F4F5F7" stroke="#D5DAE4" stroke-width="2"/>
-  <g transform="translate(54 54) scale(0.9) translate(-48 -56.25)">
+  <g transform="translate(54 54) scale(0.86) translate(-51.5 -57)">
     <path clip-path="url(#top)" fill="#14161B" fill-rule="evenodd" d="M48,31.5a26.5,26.5 0,1 1,0 53a26.5,26.5 0,1 1,0 -53zM48,40.5a17.5,17.5 0,1 0,0 35a17.5,17.5 0,1 0,0 -35z"/>
     <path clip-path="url(#bot)" fill="#14161B" fill-rule="evenodd" d="M48,31.5a26.5,26.5 0,1 1,0 53a26.5,26.5 0,1 1,0 -53zM48,40.5a17.5,17.5 0,1 0,0 35a17.5,17.5 0,1 0,0 -35z"/>
     <path fill="#14161B" d="M65.5,32.5a4.5,4.5 0,0 1,9 0v47.5a4.5,4.5 0,0 1,-9 0z"/>
-    <path fill="#0F766E" d="M35.5,55.5h11a2.5,2.5 0,0 1,0 5h-11a2.5,2.5 0,0 1,0 -5z"/>
+    <path fill="#14161B" d="M35.5,55.5h11a2.5,2.5 0,0 1,0 5h-11a2.5,2.5 0,0 1,0 -5z"/>
   </g>
 </svg>

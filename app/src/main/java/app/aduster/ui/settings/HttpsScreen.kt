@@ -106,7 +106,8 @@ fun HttpsScreen(vm: MainViewModel, onBack: () -> Unit) {
     var draft by rememberSaveable(stateSaver = EditorDraftSaver) { mutableStateOf<EditorDraft?>(null) }
     LaunchedEffect(Unit) {
         val stored = vm.storedSettings().httpsExclusions
-        draft = draft?.based(stored) ?: EditorDraft.loaded(stored, trimStart = true)
+        val restored = vm.takeRetainedDraft("https_exclusions") ?: draft
+        draft = restored?.based(stored) ?: EditorDraft.loaded(stored, trimStart = true)
     }
     val read by vm.settingsRead.collectAsStateWithLifecycle()
     LaunchedEffect(s.httpsExclusions, read, draft == null) { if (read) draft = draft?.stored(s.httpsExclusions) }
@@ -139,7 +140,13 @@ fun HttpsScreen(vm: MainViewModel, onBack: () -> Unit) {
     val activity = ctx as? android.app.Activity
     DisposableEffect(Unit) {
         onDispose {
-            if (activity?.isChangingConfigurations != true) save("Never-decrypt list saved")
+            if (activity?.isChangingConfigurations == true) {
+                val d = draft
+                if (d != null && d.changed && d.saveable() == null) vm.retainDraft("https_exclusions", d)
+            } else {
+                vm.retainDraft("https_exclusions", null)
+                save("Never-decrypt list saved")
+            }
         }
     }
     LifecycleEventEffect(Lifecycle.Event.ON_STOP) {

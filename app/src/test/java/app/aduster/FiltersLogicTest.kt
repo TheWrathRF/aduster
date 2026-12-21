@@ -722,7 +722,10 @@ class FiltersLogicTest {
         val read = back.based(big)
         assertTrue(read.changed)
         assertNull("untouched: read from the settings again", EditorDraft.loaded(big).typed(big).saveable())
-        assertNull("over 100,000: read from the settings again", EditorDraft.loaded("r".repeat(100_001)).saveable())
+        assertNull("over 100,000 untouched: read from the settings again", EditorDraft.loaded("r".repeat(100_001)).saveable())
+        val hugeDirty = EditorDraft.loaded("r".repeat(100_000)).typed("r".repeat(100_001))
+        assertTrue(hugeDirty.changed)
+        assertNull("over 100,000 dirty: too large for saved state bundle", hugeDirty.saveable())
     }
 
     /**

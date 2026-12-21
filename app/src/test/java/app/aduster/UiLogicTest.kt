@@ -311,6 +311,34 @@ class UiLogicTest {
         assertEquals(2, app.aduster.ui.log.logDays(days).size)
     }
 
+    @Test
+    fun shouldRebuildLedgerSkipsUnmatchingTailPolls() {
+        fun e(seq: Long, name: String, action: QueryAction) = LogItem(seq, seq * 1000, name, 1, 10, action, rule = "", list = "", micros = 0)
+        val a = e(1, "allowed.test", QueryAction.UPSTREAM)
+        val b = e(2, "ads.test", QueryAction.BLOCKED)
+        val prev = listOf(b, a)
+        val onlyBlocked: (LogItem) -> Boolean = { it.action.blocked }
+
+        assertTrue(app.aduster.ui.log.shouldRebuildLedger(null, prev, false, onlyBlocked))
+        assertTrue(app.aduster.ui.log.shouldRebuildLedger(prev, prev, true, onlyBlocked))
+        assertFalse(app.aduster.ui.log.shouldRebuildLedger(prev, prev, false, onlyBlocked))
+
+        val cAllowed = e(3, "ok.test", QueryAction.UPSTREAM)
+        assertFalse(app.aduster.ui.log.shouldRebuildLedger(prev, listOf(cAllowed, b, a), false, onlyBlocked))
+
+        val dBlocked = e(4, "track.test", QueryAction.BLOCKED)
+        assertTrue(app.aduster.ui.log.shouldRebuildLedger(prev, listOf(dBlocked, b, a), false, onlyBlocked))
+
+        // Ring wrap dropping an unmatched tail item skips rebuild; dropping a matched item rebuilds.
+        assertFalse(app.aduster.ui.log.shouldRebuildLedger(prev, listOf(cAllowed, b), false, onlyBlocked))
+        val prevTwoBlocked = listOf(dBlocked, b)
+        assertTrue(app.aduster.ui.log.shouldRebuildLedger(prevTwoBlocked, listOf(cAllowed, dBlocked), false, onlyBlocked))
+
+        // Clear or completely replaced head forces rebuild.
+        assertTrue(app.aduster.ui.log.shouldRebuildLedger(prev, emptyList(), false, onlyBlocked))
+        assertTrue(app.aduster.ui.log.shouldRebuildLedger(prev, listOf(cAllowed), false, onlyBlocked))
+    }
+
     /** A Log row says what happened in a word, tones each outcome, and names the page when blocked in one. */
     @Test
     fun logRowWords() {

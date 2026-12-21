@@ -581,11 +581,11 @@ private fun DrawScope.drawRobot(p: MascotPose, s: Scene, scratch: MascotScratch)
         drawPath(ChestShade, Color(0xFF9BAEDC))
         fillStroke(Collar, Color(0xFF7181F3))
         withTransform({
-            translate(-8f, 166f)
+            translate(-8.16f, 166f)
             scale(.68f, .68f, Offset.Zero)
         }) {
             drawPath(LogoBody, Color(0xFF2E3A5E))
-            drawPath(LogoBar, Color(0xFF0F766E))
+            drawPath(LogoBar, Color(0xFF2E3A5E))
         }
     }
 

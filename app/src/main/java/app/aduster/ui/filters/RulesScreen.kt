@@ -203,7 +203,8 @@ fun RulesScreen(vm: MainViewModel, onBack: () -> Unit) {
     var draft by rememberSaveable(stateSaver = EditorDraftSaver) { mutableStateOf<EditorDraft?>(null) }
     LaunchedEffect(Unit) {
         val stored = vm.storedSettings().userRules
-        draft = draft?.based(stored) ?: EditorDraft.loaded(stored)
+        val restored = vm.takeRetainedDraft("rules") ?: draft
+        draft = restored?.based(stored) ?: EditorDraft.loaded(stored)
     }
     // A rule stored elsewhere while this screen is open (Share to Aduster, a Log row's Allow) is
     // taken in while the user has typed nothing: leaving must not save the old text over it.
@@ -245,7 +246,13 @@ fun RulesScreen(vm: MainViewModel, onBack: () -> Unit) {
     val activity = ctx as? android.app.Activity
     DisposableEffect(Unit) {
         onDispose {
-            if (activity?.isChangingConfigurations != true) save("Rules saved")
+            if (activity?.isChangingConfigurations == true) {
+                val d = draft
+                if (d != null && d.changed && d.saveable() == null) vm.retainDraft("rules", d)
+            } else {
+                vm.retainDraft("rules", null)
+                save("Rules saved")
+            }
         }
     }
     // Leaving the app (Home, switching to a browser) saves too: the rules apply at once, and an

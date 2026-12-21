@@ -179,15 +179,31 @@ fun LogScreen(vm: MainViewModel, open: (Sub) -> Unit = {}) {
     }
 
     // The ledger is rebuilt at every poll over up to 10,000 entries: off the main thread. Null
-    // until the first one is ready (no "Nothing logged yet" flash).
+    // until the first one is ready (no "Nothing logged yet" flash). Skip full rebuilds when only
+    // new non-matching tail entries arrived under unchanged filter criteria.
     var rows by remember { mutableStateOf<List<LogLine>?>(null) }
+    var lastEntries by remember { mutableStateOf<List<LogItem>?>(null) }
+    var lastFilterKey by remember { mutableStateOf<List<Any?>?>(null) }
     val logRead by vm.logRead.collectAsStateWithLifecycle()
     LaunchedEffect(entries, query, activeKind, inBrowsers, pages, app, labels, browsers, logRead) {
         // Not read from the core yet: an empty log is not "Nothing logged yet".
         if (entries.isEmpty() && !logRead) return@LaunchedEffect
-        rows = withContext(Dispatchers.Default) {
+        val filterKey = listOf(query, activeKind, inBrowsers, pages, app, labels, browsers)
+        val prev = lastEntries
+        val rebuild = shouldRebuildLedger(prev, entries, lastFilterKey != filterKey || rows == null) { e ->
+            logMatches(e, activeKind, inBrowsers, pages, app, query, browsers) { uid -> appName(labels, uid) }
+        }
+        if (!rebuild) {
+            lastEntries = entries
+            lastFilterKey = filterKey
+            return@LaunchedEffect
+        }
+        val built = withContext(Dispatchers.Default) {
             ledgerOf(entries.filter { logMatches(it, activeKind, inBrowsers, pages, app, query, browsers) { uid -> appName(labels, uid) } })
         }
+        rows = built
+        lastEntries = entries
+        lastFilterKey = filterKey
     }
     val lines = rows.orEmpty()
 
@@ -556,6 +572,36 @@ internal val LogItem.connection: Boolean get() = qtype == 0 && action != QueryAc
  * [query] part of the domain or the app's name. Pause and resume markers divide the list whatever
  * the view, but not a search or one app's rows.
  */
+/**
+ * True when [ledgerOf] must run again: on first load, filter/label/clear changes, a shrunk or
+ * reset list, or when any newly prepended entry (or dropped ring tail) matches the active filter.
+ */
+internal fun shouldRebuildLedger(
+    prev: List<LogItem>?,
+    next: List<LogItem>,
+    force: Boolean,
+    matches: (LogItem) -> Boolean,
+): Boolean {
+    if (force || prev == null) return true
+    if (next === prev) return false
+    if (prev.isEmpty()) return next.isNotEmpty()
+    if (next.isEmpty()) return true
+    val prevHead = prev.first()
+    // Find where the previous newest item sits in `next` (entries are newest-first).
+    val headIdx = next.indexOfFirst { it === prevHead }
+    if (headIdx < 0) return true
+    // Same head: only rebuild if size changed and a removed tail item matched.
+    val prevKept = next.size - headIdx
+    if (prevKept > prev.size) return true
+    for (i in 0 until headIdx) {
+        if (matches(next[i])) return true
+    }
+    for (i in prevKept until prev.size) {
+        if (matches(prev[i])) return true
+    }
+    return false
+}
+
 internal fun logMatches(e: LogItem, kind: Int, inBrowsers: Boolean, pages: Boolean, app: Int?, query: String, browsers: Set<Int>, appName: (Int) -> String): Boolean {
     val q = query.trim().lowercase()
     if (e.action.marker) return q.isEmpty() && app == null

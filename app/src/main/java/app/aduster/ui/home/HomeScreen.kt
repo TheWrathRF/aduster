@@ -50,6 +50,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.layout.FirstBaseline
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
@@ -114,6 +115,7 @@ import app.aduster.ui.theme.LocalPalette
 import app.aduster.ui.theme.Type
 import app.aduster.ui.theme.pastBar
 import app.aduster.vpn.Timeline
+import kotlin.math.roundToInt
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
@@ -213,17 +215,24 @@ fun HomeScreen(
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                     itemVerticalAlignment = Alignment.CenterVertically,
                 ) {
+                    // The mark sits with the title like a letter: the centre of its ring on the centre
+                    // of the title's capitals, measured from the title's first baseline. Centred on
+                    // the whole block it hung below "Protected" and floated between "Paused" and its
+                    // detail line. The title's size is turned into pixels before the cap ratio: Android
+                    // scales large font sizes non-linearly, so a scaled-down sp value grows more than
+                    // the title does (at 200 % the ring sat 6.9 px above the capitals' centre).
+                    val capHalf = with(LocalDensity.current) { Type.dialogTitle.fontSize.toPx() * CAP_HEIGHT / 2 }
                     Row(
                         Modifier.padding(end = 12.dp),
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(9.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
-                        Box(Modifier.size(26.dp)) {
-                            Icon(AdIcons.LogoBody, null, tint = p.text, modifier = Modifier.size(26.dp))
-                            Icon(AdIcons.LogoBar, null, tint = p.accent, modifier = Modifier.size(26.dp))
+                        Box(Modifier.size(HeaderMark).alignBy { (it.measuredHeight * RING_CENTRE + capHalf).roundToInt() }) {
+                            Icon(AdIcons.LogoBody, null, tint = p.text, modifier = Modifier.size(HeaderMark))
+                            Icon(AdIcons.LogoBar, null, tint = p.text, modifier = Modifier.size(HeaderMark))
                         }
                         val detail = statusDetail(state, s.pausedUntil)
-                        Column {
+                        Column(Modifier.alignBy(FirstBaseline)) {
                             AnimatedContent(
                                 targetState = state,
                                 transitionSpec = { fadeIn(tween(Motion.MEDIUM, delayMillis = Motion.SHORT)) togetherWith fadeOut(tween(Motion.SHORT)) },
@@ -498,6 +507,13 @@ private fun openPrivateDnsSettings(ctx: Context) {
 }
 
 private val HeroButtonHeight = 38.dp
+
+/** The header's mark, and where the centre of its ring sits in the 24-unit icon (`AdIcons.LogoBody`). */
+private val HeaderMark = 21.dp
+private const val RING_CENTRE = 12.695f / 24f
+
+/** Google Sans Medium's cap height as a share of its size (the "H" measured from the bundled font). */
+private const val CAP_HEIGHT = 0.716f
 private val MascotHeight = 176.dp
 
 /** Compact neutral Turn off button beside Pause/Resume: 38 dp circle, 48 dp touch target. */
