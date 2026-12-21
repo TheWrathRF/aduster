@@ -365,13 +365,13 @@ class HomeLogicTest {
         val rewound = app.aduster.ui.log.logPinAfterUpdate(scrolled, entriesEmpty = false, logRead = true, topSeq = 100L)
         assertEquals(app.aduster.ui.log.LogScrollPin(pinnedTop = false, seenSeq = 100L), rewound)
 
-        // A leading restart marker (negative sequence) must not reset topSeqOf below real query entries.
+        // A leading restart marker (negative sequence) must not reset topKeyOf below real query entries.
         val withRestart = listOf(
             app.aduster.ui.log.LogLine.Marker(LogItem(-999L, 2_000L, "", 0, -1, QueryAction.RESTARTED, null, null, 0)),
             app.aduster.ui.log.LogLine.Day(20_000L, "d20000"),
             app.aduster.ui.log.LogLine.Query(listOf(LogItem(42L, 1_000L, "a.example", 1, 10, QueryAction.UPSTREAM, null, null, 0))),
         )
-        assertEquals(42L, app.aduster.ui.log.topSeqOf(withRestart))
+        assertEquals(42L, app.aduster.ui.log.topKeyOf(withRestart))
     }
 
     /** Short DNS labels disclose invalid custom fallbacks and keep AdGuard's unfiltered qualifier. */

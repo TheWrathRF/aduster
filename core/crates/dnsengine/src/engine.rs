@@ -135,7 +135,7 @@ pub(crate) fn drain(budget: usize, buf: &mut [u8], read: &mut dyn FnMut(&mut [u8
 struct Ctx<W> {
     shared: Arc<Shared>,
     tun: W,
-    inflight: RefCell<HashMap<Key, Vec<Pending>>>,
+    inflight: RefCell<HashMap<(Key, u64), Vec<Pending>>>,
     out: RefCell<Vec<u8>>,
     /// App lookups queued or running ([`MAX_UID_LOOKUPS`]).
     uid_lookups: Arc<AtomicUsize>,
@@ -435,8 +435,21 @@ fn handle_query<W: TunWrite + 'static>(ctx: &Rc<Ctx<W>>, u: packet::Udp) {
     {
         let resp = dns::blocked_response(u.payload, &q, cfg.block_mode, cfg.blocked_ttl);
         answer(ctx, &u, &q, uid, resp, Action::BlockedCname, if logging { why } else { None }, t0);
+        // When the blocked entry is stale, schedule a bounded background refresh so an upstream
+        // alias change to a clean target recovers before the optimistic window expires.
+        if matches!(cached, Lookup::Stale(..)) {
+            let asked_on = shared.answer_generation.load(Ordering::Acquire);
+            let ikey = (key.clone(), asked_on);
+            let mut inflight = ctx.inflight.borrow_mut();
+            if !inflight.contains_key(&ikey) && inflight.len() < MAX_INFLIGHT {
+                inflight.insert(ikey, Vec::new());
+                tokio::task::spawn_local(forward(ctx.clone(), key, asked_on, u.payload.to_vec()));
+            }
+        }
         return;
     }
+    let asked_on = shared.answer_generation.load(Ordering::Acquire);
+    let ikey = (key.clone(), asked_on);
     match cached {
         Lookup::Fresh(r, _) => {
             answer(ctx, &u, &q, uid, r, Action::Cache, None, t0);
@@ -447,9 +460,9 @@ fn handle_query<W: TunWrite + 'static>(ctx: &Rc<Ctx<W>>, u: packet::Udp) {
             // The refresh counts as a name in flight: beyond the limit the old answer is served
             // and not refreshed now (the next query for it tries again).
             let mut inflight = ctx.inflight.borrow_mut();
-            if !inflight.contains_key(&key) && inflight.len() < MAX_INFLIGHT {
-                inflight.insert(key.clone(), Vec::new());
-                tokio::task::spawn_local(forward(ctx.clone(), key, u.payload.to_vec()));
+            if !inflight.contains_key(&ikey) && inflight.len() < MAX_INFLIGHT {
+                inflight.insert(ikey, Vec::new());
+                tokio::task::spawn_local(forward(ctx.clone(), key, asked_on, u.payload.to_vec()));
             }
             return;
         }
@@ -457,11 +470,11 @@ fn handle_query<W: TunWrite + 'static>(ctx: &Rc<Ctx<W>>, u: packet::Udp) {
     }
 
     let mut inflight = ctx.inflight.borrow_mut();
-    let waiting = inflight.get(&key).map(Vec::len);
+    let waiting = inflight.get(&ikey).map(Vec::len);
     if let Some(n) = waiting
         && n < MAX_WAITERS
     {
-        inflight.get_mut(&key).expect("in flight").push(Pending::new(&u, q, uid, t0));
+        inflight.get_mut(&ikey).expect("in flight").push(Pending::new(&u, q, uid, t0));
         shared.counters.coalesced.fetch_add(1, Ordering::Relaxed);
         return;
     }
@@ -473,9 +486,9 @@ fn handle_query<W: TunWrite + 'static>(ctx: &Rc<Ctx<W>>, u: packet::Udp) {
         answer(ctx, &u, &q, uid, r, Action::Failed, None, t0);
         return;
     }
-    inflight.insert(key.clone(), vec![Pending::new(&u, q, uid, t0)]);
+    inflight.insert(ikey, vec![Pending::new(&u, q, uid, t0)]);
     drop(inflight);
-    tokio::task::spawn_local(forward(ctx.clone(), key, u.payload.to_vec()));
+    tokio::task::spawn_local(forward(ctx.clone(), key, asked_on, u.payload.to_vec()));
 }
 
 /// The rule that blocks a name in a CNAME chain (CNAME cloaking: a first-party name that
@@ -493,10 +506,10 @@ fn cname_blocked<S: AsRef<str>>(shared: &Shared, cfg: &crate::Config, cnames: &[
     })
 }
 
-async fn forward<W: TunWrite>(ctx: Rc<Ctx<W>>, key: Key, raw: Vec<u8>) {
+async fn forward<W: TunWrite>(ctx: Rc<Ctx<W>>, key: Key, asked_on: u64, raw: Vec<u8>) {
     let shared = ctx.shared.clone();
     let t_fwd = Instant::now();
-    let asked_on = shared.answer_generation.load(std::sync::atomic::Ordering::Acquire);
+    let ikey = (key.clone(), asked_on);
     // One upstream query per name for both paths: a lookup the HTTPS filter has in flight for
     // this name is joined, and one made here is joined by it.
     // `kept`: the answer's facts, when it was kept (cached, noted) before the lookups that joined
@@ -512,7 +525,7 @@ async fn forward<W: TunWrite>(ctx: Rc<Ctx<W>>, key: Key, raw: Vec<u8>) {
         ),
         crate::resolve::Coalesce::Lead(mut lead) => {
             // Waited for: an app's query (a background refresh has none) or a joined lookup.
-            let waited = || ctx.inflight.borrow().get(&key).is_some_and(|w| !w.is_empty()) || lead.joined();
+            let waited = || ctx.inflight.borrow().get(&ikey).is_some_and(|w| !w.is_empty()) || lead.joined();
             let r = shared.upstream_exchange(&raw, waited).await;
             // Kept before `lead` goes (its drop releases the HTTPS filter's lookups that joined,
             // on another thread): one that asks again at once finds the answer in the cache and
@@ -532,7 +545,7 @@ async fn forward<W: TunWrite>(ctx: Rc<Ctx<W>>, key: Key, raw: Vec<u8>) {
             (Err(std::io::Error::other("too many lookups in flight")), None)
         }
     };
-    let waiters = ctx.inflight.borrow_mut().remove(&key).unwrap_or_default();
+    let waiters = ctx.inflight.borrow_mut().remove(&ikey).unwrap_or_default();
     let cfg = shared.config.load();
 
     // An upstream that could not answer (an error, or its SERVFAIL/REFUSED) is covered by an
@@ -1614,7 +1627,7 @@ mod tests {
         let r = crate::resolve_with(&shared, "b.test", false).await.unwrap();
         assert!(r.addrs.iter().all(|ip| ip.is_ipv4()), "{:?}", r.addrs);
         assert_eq!(hits.load(Ordering::SeqCst), 2, "the proxy asked for A only");
-        assert!(crate::resolve_family(&shared, "b.test", true).await.unwrap().is_empty());
+        assert!(crate::resolve_family(&shared, "b.test", true).await.unwrap().0.is_empty());
         // A network without IPv4 (no NAT64 either) keeps its IPv6 answers.
         shared.set_network(vec![up], false, true, 2);
         run_loop(shared.clone(), vec![typed(4, "c.test", dns::TYPE_AAAA)], 1).await;
@@ -1956,6 +1969,135 @@ mod tests {
             "pre-change answer must not populate new network cache"
         );
         assert!(!shared.saw_public_recently("rebind.test"), "pre-change public answer must not poison new network public_seen");
+    }
+
+    /// A second tunnel query arriving after a resolver change on the same network handle must not
+    /// coalesce onto a pre-change tunnel lookup still waiting on the old resolver.
+    #[tokio::test]
+    async fn tunnel_queries_do_not_coalesce_across_resolver_change() {
+        let old_srv = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let old_addr = old_srv.local_addr().unwrap();
+        let old_asked = Arc::new(Notify::new());
+        let old_go = Arc::new(Notify::new());
+        {
+            let (srv, asked, go) = (old_srv.clone(), old_asked.clone(), old_go.clone());
+            tokio::spawn(async move {
+                let mut buf = [0u8; 512];
+                let (n, from) = srv.recv_from(&mut buf).await.unwrap();
+                asked.notify_one();
+                go.notified().await;
+                let q = dns::parse_query(&buf[..n]).unwrap();
+                let mut r = dns::blocked_response(&buf[..n], &q, dns::BlockMode::NullIp, 300);
+                let l = r.len();
+                let at = if q.edns { l - 11 - 4 } else { l - 4 };
+                r[at..at + 4].copy_from_slice(&[203, 0, 113, 11]);
+                let _ = srv.send_to(&r, from).await;
+            });
+        }
+        let new_srv = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let new_addr = new_srv.local_addr().unwrap();
+        {
+            let srv = new_srv.clone();
+            tokio::spawn(async move {
+                let mut buf = [0u8; 512];
+                while let Ok((n, from)) = srv.recv_from(&mut buf).await {
+                    let q = dns::parse_query(&buf[..n]).unwrap();
+                    let mut r = dns::blocked_response(&buf[..n], &q, dns::BlockMode::NullIp, 300);
+                    let l = r.len();
+                    let at = if q.edns { l - 11 - 4 } else { l - 4 };
+                    r[at..at + 4].copy_from_slice(&[198, 51, 100, 22]);
+                    let _ = srv.send_to(&r, from).await;
+                }
+            });
+        }
+
+        let shared = Shared::new(Config { resolve_uids: false, ..Config::default() });
+        shared.set_network(vec![old_addr], true, false, 1);
+        let (tx, rx) = mpsc::unbounded_channel();
+        let out = VecWriter::default();
+        let local = tokio::task::LocalSet::new();
+        let stop = Arc::new(Notify::new());
+        let loop_ = local.spawn_local(serve(shared.clone(), ChanReader(rx), out.clone(), stop.clone()));
+        local
+            .run_until(async {
+                tx.send(query_packet(101, "split.test", 53)).unwrap();
+                old_asked.notified().await;
+                // Switch resolvers on the same handle while tunnel query 101 is still in flight.
+                shared.set_network(vec![new_addr], true, false, 1);
+                tx.send(query_packet(102, "split.test", 53)).unwrap();
+                wait_for(&out, 1).await;
+                let first_reply = answer(&out.0.borrow()[0]).expect("reply for query 102");
+                assert_eq!(dns::id_of(&first_reply), 102);
+                assert_eq!(dns::inspect(&first_reply).unwrap().addrs[0].to_string(), "198.51.100.22");
+                // Releasing the old resolver answers query 101 without overwriting cache.
+                old_go.notify_one();
+                wait_for(&out, 2).await;
+                let second_reply = answer(&out.0.borrow()[1]).expect("reply for query 101");
+                assert_eq!(dns::id_of(&second_reply), 101);
+                assert_eq!(dns::inspect(&second_reply).unwrap().addrs[0].to_string(), "203.0.113.11");
+            })
+            .await;
+        stop.notify_one();
+        let _ = local.run_until(loop_).await;
+        let key = Key { name: "split.test".into(), qtype: dns::TYPE_A, qclass: dns::CLASS_IN, do_bit: false };
+        let Lookup::Fresh(cached, _) = shared.cache.lock().get(&key, 3, false, crate::clock::boot_ms()) else {
+            panic!("expected new resolver answer cached");
+        };
+        assert_eq!(dns::inspect(&cached).unwrap().addrs[0].to_string(), "198.51.100.22");
+    }
+
+    /// A stale cached entry whose CNAME alias is blocked still schedules a bounded background
+    /// refresh so a clean upstream change takes effect on the next lookup instead of staying
+    /// blocked for the entire optimistic stale window.
+    #[tokio::test]
+    async fn stale_blocked_cname_schedules_background_refresh() {
+        let (up, hits) = fake_resolver(0).await;
+        let shared = shared_with(up);
+        let (lists, _) = matcher::compile(&[Source { name: "l", text: "||tracker.test^\n", user: false, allow: false }]);
+        let (user, _) = matcher::compile(&[Source { name: "u", text: "", user: true, allow: false }]);
+        shared.set_filters(Filters { lists: Table::from_bytes(lists).unwrap(), user: Table::from_bytes(user).unwrap() });
+
+        // Seed cache with a 1-second entry aliased to blocked tracker.test.
+        let key = Key { name: "shop.test".into(), qtype: dns::TYPE_A, qclass: dns::CLASS_IN, do_bit: false };
+        let raw = dns::build_query(1, "shop.test", dns::TYPE_A);
+        let q = dns::parse_query(&raw).unwrap();
+        let mut resp = dns::blocked_response(&raw, &q, dns::BlockMode::NullIp, 1);
+        let l = resp.len();
+        let at = if q.edns { l - 11 - 4 } else { l - 4 };
+        resp[at..at + 4].copy_from_slice(&[203, 0, 113, 33]);
+        let mut info = dns::inspect(&resp).unwrap();
+        info.cnames = vec!["tracker.test".into()];
+        assert!(shared.cache.lock().insert(key.clone(), &resp, &info));
+
+        // Let the entry cross TTL into the optimistic stale window.
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        let (tx, rx) = mpsc::unbounded_channel();
+        let out = VecWriter::default();
+        let local = tokio::task::LocalSet::new();
+        let stop = Arc::new(Notify::new());
+        let loop_ = local.spawn_local(serve(shared.clone(), ChanReader(rx), out.clone(), stop.clone()));
+        local
+            .run_until(async {
+                tx.send(query_packet(201, "shop.test", 53)).unwrap();
+                wait_for(&out, 1).await;
+                let first = answer(&out.0.borrow()[0]).expect("first reply");
+                assert_eq!(dns::inspect(&first).unwrap().addrs[0].to_string(), "0.0.0.0", "stale CNAME stays blocked immediately");
+                // Wait for the background refresh to reach upstream and populate the clean reply.
+                for _ in 0..40 {
+                    if hits.load(Ordering::SeqCst) >= 1 && matches!(shared.cache.lock().get(&key, 2, false, crate::clock::boot_ms()), Lookup::Fresh(_, None)) {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+                assert!(hits.load(Ordering::SeqCst) >= 1, "stale blocked CNAME must trigger background refresh");
+                tx.send(query_packet(202, "shop.test", 53)).unwrap();
+                wait_for(&out, 2).await;
+                let second = answer(&out.0.borrow()[1]).expect("second reply");
+                assert_eq!(dns::inspect(&second).unwrap().addrs[0].to_string(), "1.2.3.4", "clean refreshed answer should now be served");
+            })
+            .await;
+        stop.notify_one();
+        let _ = local.run_until(loop_).await;
     }
 
     /// An unreachable upstream with nothing cached: SERVFAIL, recorded once. The loop stops on

@@ -88,21 +88,25 @@ pub async fn resolve_with(shared: &Arc<Shared>, host: &str, fresh: bool) -> io::
     Ok(Resolved { addrs, cached, cnames, ttl, age_ms })
 }
 
-/// One family's addresses (`v6`: AAAA), from the cache or by joining the lookup in flight (the
-/// family [`resolve_with`] did not wait for is usually still being asked when the proxy's
-/// connect falls back to it). Its failure is only counted, as that lookup's is. The lookup runs
-/// as its own task (as [`resolve_with`]'s): the caller is dropped when its connect wins, and a
-/// lookup leading the upstream query would take every app joined to it down with it.
-pub async fn resolve_family(shared: &Arc<Shared>, host: &str, v6: bool) -> io::Result<Vec<IpAddr>> {
+/// One family's addresses and CNAME chain (`v6`: AAAA), from the cache or by joining the lookup
+/// in flight (the family [`resolve_with`] did not wait for is usually still being asked when the
+/// proxy's connect falls back to it). Its failure is only counted, as that lookup's is. The
+/// lookup runs as its own task (as [`resolve_with`]'s): the caller is dropped when its connect
+/// wins, and a lookup leading the upstream query would take every app joined to it down with it.
+pub async fn resolve_family(shared: &Arc<Shared>, host: &str, v6: bool) -> io::Result<(Vec<IpAddr>, Vec<String>)> {
     if v6 && shared.ipv4_only(&shared.config.load()) {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), Vec::new()));
     }
     let name = host.trim_end_matches('.').to_ascii_lowercase();
     let qtype = if v6 { dns::TYPE_AAAA } else { dns::TYPE_A };
     let s = shared.clone();
     let task = tokio::spawn(async move { lookup(&s, &name, qtype, false, &AtomicBool::new(true)).await });
     let (resp, ..) = task.await.unwrap_or_else(|e| Err(io::Error::other(e)))?;
-    Ok(dns::inspect(&resp).map(|i| i.addrs).unwrap_or_default().into_iter().filter(|ip| !ip.is_unspecified()).collect())
+    let Some(info) = dns::inspect(&resp) else {
+        return Ok((Vec::new(), Vec::new()));
+    };
+    let addrs = info.addrs.into_iter().filter(|ip| !ip.is_unspecified()).collect();
+    Ok((addrs, info.cnames))
 }
 
 type Family = io::Result<(Vec<u8>, bool, Option<u32>, u64)>;
@@ -694,5 +698,46 @@ mod tests {
         // Newer generation is not starved by draining old-generation keys.
         assert!(matches!(coalesce(&shared, &extra, 2), Coalesce::Lead(_)), "new generation should lead");
         drop(leads);
+    }
+
+    /// `resolve_family` returns both the IP addresses and the CNAME chain from that exact answer,
+    /// including for TTL-0 responses that are not cached.
+    #[tokio::test]
+    async fn resolve_family_returns_answer_cnames() {
+        let server = std::sync::Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let addr = server.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut buf = [0u8; 512];
+            while let Ok((n, from)) = server.recv_from(&mut buf).await {
+                let q = dns::parse_query(&buf[..n]).unwrap();
+                // Build a TTL-0 CNAME -> A reply.
+                let mut r = Vec::new();
+                r.extend_from_slice(&q.id.to_be_bytes());
+                r.extend_from_slice(&[0x81, 0x80, 0, 1, 0, 2, 0, 0, 0, 0]);
+                let q_end = 12 + {
+                    let mut p = 12;
+                    while p < n && buf[p] != 0 {
+                        p += 1 + buf[p] as usize;
+                    }
+                    (p + 1 + 4) - 12
+                };
+                r.extend_from_slice(&buf[12..q_end]);
+                // CNAME: alias.test -> tracker.test (TTL 0)
+                r.extend_from_slice(&[0xc0, 0x0c, 0, 5, 0, 1, 0, 0, 0, 0]);
+                let target = b"\x07tracker\x04test\x00";
+                r.extend_from_slice(&(target.len() as u16).to_be_bytes());
+                let cname_off = r.len();
+                r.extend_from_slice(target);
+                // A: tracker.test -> 203.0.113.7 (TTL 0)
+                r.extend_from_slice(&(0xc000u16 | cname_off as u16).to_be_bytes());
+                r.extend_from_slice(&[0, 1, 0, 1, 0, 0, 0, 0, 0, 4, 203, 0, 113, 7]);
+                let _ = server.send_to(&r, from).await;
+            }
+        });
+        let shared = Shared::new(Config::default());
+        shared.set_network(vec![addr], true, false, 1);
+        let (addrs, cnames) = resolve_family(&shared, "alias.test", false).await.unwrap();
+        assert_eq!(addrs, vec!["203.0.113.7".parse::<IpAddr>().unwrap()]);
+        assert_eq!(cnames, vec!["tracker.test".to_string()]);
     }
 }

@@ -290,8 +290,11 @@ impl PublicSeen {
     }
 
     fn insert(&mut self, name: &str, net_gen: u64, now_ms: u64) {
+        if net_gen < self.net_gen {
+            return;
+        }
         let bucket = now_ms / PUBLIC_SEEN_MS;
-        if self.net_gen != net_gen {
+        if net_gen > self.net_gen {
             self.cur.fill(0);
             self.prev.fill(0);
             (self.cur_names, self.prev_names) = (0, 0);
@@ -553,23 +556,32 @@ impl Shared {
     /// own names, or a public one for a name the new network calls its own, must not be served
     /// on the new network.
     pub(crate) fn keep_answer(&self, asked_on: u64, key: &cache::Key, resp: &[u8], info: &dns::ResponseInfo) {
-        // The generation is read with the cache locked: a change that empties the cache bumps it
-        // under the same lock, so an answer is never inserted after the emptying it predates.
-        let mut cache = self.cache.lock();
-        if self.answer_generation.load(Ordering::Acquire) != asked_on {
-            return;
+        // Both generations are read with the cache locked: `set_network` bumps them under the same
+        // lock, so an answer that passes `asked_on` always pairs with the `net_generation` it was
+        // answered on, never with a newer network that arrived right after the cache unlocked.
+        let net_gen = {
+            let mut cache = self.cache.lock();
+            if self.answer_generation.load(Ordering::Acquire) != asked_on {
+                return;
+            }
+            cache.insert(key.clone(), resp, info);
+            self.net_generation.load(Ordering::Acquire)
+        };
+        self.note_answer_on(&key.name, info, net_gen);
+    }
+
+    /// Notes that `name` got an answer with a public address on `net_gen`.
+    pub(crate) fn note_answer_on(&self, name: &str, info: &dns::ResponseInfo, net_gen: u64) {
+        if info.addrs.iter().any(|ip| !cache::is_local(ip) && !ip.is_unspecified() && !ip.is_multicast()) {
+            self.public_seen.lock().insert(name, net_gen, clock::boot_ms());
         }
-        cache.insert(key.clone(), resp, info);
-        drop(cache);
-        self.note_answer(&key.name, info);
     }
 
     /// Notes that `name` got an answer with a public address on the current network.
+    #[cfg(test)]
     pub(crate) fn note_answer(&self, name: &str, info: &dns::ResponseInfo) {
-        if info.addrs.iter().any(|ip| !cache::is_local(ip) && !ip.is_unspecified() && !ip.is_multicast()) {
-            let g = self.net_generation.load(Ordering::Acquire);
-            self.public_seen.lock().insert(name, g, clock::boot_ms());
-        }
+        let g = self.net_generation.load(Ordering::Acquire);
+        self.note_answer_on(name, info, g);
     }
 
     /// True if `name` resolved to a public address on this network within the last 10 minutes.
@@ -603,33 +615,41 @@ impl Shared {
         // Only a different network makes existing connections useless; a resolver or address
         // update on the same network (DHCP renewal, an IPv6 prefix) leaves them alone.
         let new_net = self.network.swap(handle, Ordering::AcqRel) != handle;
-        if new_net {
-            let g = self.net_generation.fetch_add(1, Ordering::AcqRel) + 1;
-            self.answer_generation.fetch_add(1, Ordering::AcqRel);
-            self.net_watch.send_replace(g);
-        }
         let changed = servers_changed || families_changed;
-        // A different network counts even when its resolver has the old one's address (two home
-        // routers both at 192.168.1.1).
-        if servers_changed || (new_net && handle != 0) {
-            // New network: answers that only hold on the old one (private addresses, split DNS,
-            // captive portals, negative answers) go; public ones are kept but refreshed on use.
-            // An encrypted resolver's public answers do not depend on the network, but the
-            // network's own names it did not answer do, and so does a public answer it gave for a
-            // name the new network calls its own (a campus name answered at home must not be
-            // served from the cache on campus without asking the network).
+        let mut bumped_net_gen = None;
+        if new_net || servers_changed {
+            // Bump `net_generation` and `answer_generation` under the cache lock so `keep_answer`
+            // never pairs an accepted pre-change answer with the post-change `net_generation`.
             let mut c = self.cache.lock();
-            // A resolver list change on the same network also invalidates in-flight answers from
-            // the replaced resolver without disturbing `net_generation` or open proxy connections.
-            if servers_changed && !new_net {
+            if new_net {
+                let g = self.net_generation.fetch_add(1, Ordering::AcqRel) + 1;
+                self.answer_generation.fetch_add(1, Ordering::AcqRel);
+                bumped_net_gen = Some(g);
+            } else {
+                // A resolver list change on the same network also invalidates in-flight answers
+                // from the replaced resolver without disturbing `net_generation` or open proxy
+                // connections.
                 self.answer_generation.fetch_add(1, Ordering::AcqRel);
             }
-            c.evict_local();
-            if matches!(**self.upstream.load(), upstream::Upstream::System) {
-                c.mark_stale();
-            } else {
-                c.evict_names(|n| self.network_owns(n));
+            // A different network counts even when its resolver has the old one's address (two
+            // home routers both at 192.168.1.1).
+            if servers_changed || (new_net && handle != 0) {
+                // New network: answers that only hold on the old one (private addresses, split DNS,
+                // captive portals, negative answers) go; public ones are kept but refreshed on use.
+                // An encrypted resolver's public answers do not depend on the network, but the
+                // network's own names it did not answer do, and so does a public answer it gave for
+                // a name the new network calls its own (a campus name answered at home must not be
+                // served from the cache on campus without asking the network).
+                c.evict_local();
+                if matches!(**self.upstream.load(), upstream::Upstream::System) {
+                    c.mark_stale();
+                } else {
+                    c.evict_names(|n| self.network_owns(n));
+                }
             }
+        }
+        if let Some(g) = bumped_net_gen {
+            self.net_watch.send_replace(g);
         }
         // Encrypted resolver connections were bound to the old network: not to its list of
         // resolvers, which a renewal or another address family changes on the same network.
@@ -2292,5 +2312,37 @@ mod tests {
         s.keep_answer(asked_on, &key, &resp, &info);
         assert!(matches!(s.cache.lock().get(&key, 2, false, clock::boot_ms()), cache::Lookup::Miss));
         assert!(!s.saw_public_recently("stale-resolver.example"));
+    }
+
+    /// A delayed public-history note carrying a prior `net_generation` must neither appear on the
+    /// new network nor overwrite or clear entries recorded after the network switch.
+    #[test]
+    fn stale_net_generation_insert_cannot_contaminate_public_seen() {
+        let s = Shared::new(Config::default());
+        s.set_network(vec!["192.0.2.53:53".parse().unwrap()], true, false, 1);
+        let gen1 = s.net_generation.load(Ordering::Acquire);
+        let raw = dns::build_query(1, "split.example", dns::TYPE_A);
+        let q = dns::parse_query(&raw).unwrap();
+        let mut resp = dns::blocked_response(&raw, &q, dns::BlockMode::NullIp, 300);
+        let l = resp.len();
+        let at = if q.edns { l - 11 - 4 } else { l - 4 };
+        resp[at..at + 4].copy_from_slice(&[203, 0, 113, 10]);
+        let info = dns::inspect(&resp).unwrap();
+
+        // Switch network handle before the delayed note arrives.
+        s.set_network(vec!["198.51.100.53:53".parse().unwrap()], true, false, 2);
+        let gen2 = s.net_generation.load(Ordering::Acquire);
+        assert!(gen2 > gen1);
+
+        // Delayed insert from gen1 arrives before any gen2 insert.
+        s.note_answer_on("split.example", &info, gen1);
+        assert!(!s.saw_public_recently("split.example"), "old-gen note must not match on new network");
+
+        // Record a legitimate gen2 public host, then deliver another stale gen1 note.
+        s.note_answer_on("fresh.example", &info, gen2);
+        assert!(s.saw_public_recently("fresh.example"));
+        s.note_answer_on("late-old.example", &info, gen1);
+        assert!(s.saw_public_recently("fresh.example"), "stale-gen insert must not clear current-gen public_seen");
+        assert!(!s.saw_public_recently("late-old.example"), "stale-gen insert must be ignored");
     }
 }

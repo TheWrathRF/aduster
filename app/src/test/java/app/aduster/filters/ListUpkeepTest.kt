@@ -51,6 +51,13 @@ class ListUpkeepTest {
             assertFalse(FilterUpdater.due(l, sameUrl, store, FilterUpdater.Check.MISSING, now))
             val moved = FilterMeta(lists = mapOf(l.id to ListMeta(url = "https://old.example/list.txt", checkedAt = now)))
             assertTrue("downloaded from another address", FilterUpdater.due(l, moved, store, FilterUpdater.Check.MISSING, now))
+            // Wall-clock rollback: future timestamps must be treated as due rather than waiting days.
+            val sevenDaysMs = 7L * 24 * 3600 * 1000
+            val futureChecked = FilterMeta(lists = mapOf(l.id to ListMeta(url = l.url, checkedAt = now + sevenDaysMs)))
+            assertTrue("future checkedAt is due for stale recheck", FilterUpdater.due(l, futureChecked, store, FilterUpdater.Check.STALE, now))
+            assertTrue("future fullAt requires full refresh", FilterUpdater.fullRefreshDue(now + sevenDaysMs, now))
+            assertFalse("recent fullAt allows patches", FilterUpdater.fullRefreshDue(now - 3_600_000L, now))
+            assertTrue("aged fullAt requires full refresh", FilterUpdater.fullRefreshDue(now - 5L * 24 * 3600 * 1000, now))
         } finally {
             tmp.deleteRecursively()
         }

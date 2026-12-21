@@ -133,10 +133,16 @@ impl Cache {
     /// Stores a successful upstream response. Returns false if it is not cacheable: an error, a
     /// truncated or TTL-0 answer, or one bigger than [`MAX_CACHED`] (the cache is
     /// bounded by entries, so each must stay small; such answers are rare and on no hot path).
+    /// A complete, non-truncated `NOERROR`/`NXDOMAIN` answer that cannot be cached (TTL 0 or
+    /// oversized) evicts any prior entry for `key` so a superseded stale record is not served.
     pub fn insert(&mut self, key: Key, resp: &[u8], info: &dns::ResponseInfo) -> bool {
-        let cacheable = !info.truncated && matches!(info.rcode, dns::RCODE_NOERROR | dns::RCODE_NXDOMAIN) && resp.len() <= MAX_CACHED;
+        let complete_ok = !info.truncated && matches!(info.rcode, dns::RCODE_NOERROR | dns::RCODE_NXDOMAIN);
         let ttl = info.ttl.unwrap_or(if info.rcode == dns::RCODE_NXDOMAIN { 60 } else { 0 }).min(MAX_TTL);
-        if !cacheable || ttl == 0 {
+        if !complete_ok {
+            return false;
+        }
+        if resp.len() > MAX_CACHED || ttl == 0 {
+            self.lru.pop(&key);
             return false;
         }
         let mut stored = resp.to_vec();
@@ -383,5 +389,37 @@ mod tests {
         let k2 = Key { name: "nodata.test".into(), ..key() };
         assert!(c.insert(k2, &r, &empty));
         assert_eq!(c.evict_local(), 1);
+    }
+
+    #[test]
+    fn zero_ttl_or_oversized_success_evicts_previous_entry_while_errors_keep_fallback() {
+        let mut c = Cache::new(16);
+        let r = response(100);
+        assert!(c.insert(key(), &r, &inspect(&r).unwrap()));
+        let now = crate::clock::boot_ms();
+
+        // Upstream error or truncated reply must leave the previous entry intact as fallback.
+        let mut err_info = inspect(&r).unwrap();
+        err_info.rcode = RCODE_SERVFAIL;
+        assert!(!c.insert(key(), &r, &err_info));
+        let mut trunc_info = inspect(&r).unwrap();
+        trunc_info.truncated = true;
+        assert!(!c.insert(key(), &r, &trunc_info));
+        assert!(c.get_stale_any(&key(), 1, FAILURE_STALE_MAX, now).is_some());
+
+        // A complete TTL-0 reply supersedes and removes the old entry.
+        let zero = response(0);
+        assert!(!c.insert(key(), &zero, &inspect(&zero).unwrap()));
+        assert!(matches!(c.get(&key(), 1, true, now), Lookup::Miss));
+        assert!(c.get_stale_any(&key(), 1, FAILURE_STALE_MAX, now).is_none());
+
+        // Same for a complete oversized reply.
+        assert!(c.insert(key(), &r, &inspect(&r).unwrap()));
+        let mut big = response(100);
+        let big_info = inspect(&big).unwrap();
+        big.resize(10 * 1024, 0);
+        assert!(!c.insert(key(), &big, &big_info));
+        assert!(matches!(c.get(&key(), 1, true, now), Lookup::Miss));
+        assert!(c.get_stale_any(&key(), 1, FAILURE_STALE_MAX, now).is_none());
     }
 }

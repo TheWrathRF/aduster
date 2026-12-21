@@ -303,10 +303,6 @@ class UiLogicTest {
             listOf("Today", "Yesterday", "27 Sep"),
             listOf(0L, 1L, 7L).map { app.aduster.ui.log.dayLabel(20_000L - it, today = 20_000L) },
         )
-        // "N new" counts rows, not entries: one lookup of three record types is one new row.
-        assertEquals(1, app.aduster.ui.log.freshRows(lines, seenSeq = 11))
-        assertEquals(0, app.aduster.ui.log.freshRows(lines, seenSeq = 12))
-        assertEquals(3, app.aduster.ui.log.freshRows(lines, seenSeq = 6))
         // Log days are listed newest first, once each.
         assertEquals(2, app.aduster.ui.log.logDays(days).size)
     }
@@ -337,6 +333,31 @@ class UiLogicTest {
         // Clear or completely replaced head forces rebuild.
         assertTrue(app.aduster.ui.log.shouldRebuildLedger(prev, emptyList(), false, onlyBlocked))
         assertTrue(app.aduster.ui.log.shouldRebuildLedger(prev, listOf(cAllowed), false, onlyBlocked))
+
+        // Snapshot publication invariant: if a suspended build of `prev` publishes after a clear or
+        // matching prepend, pairing `built` with `snapEntries = prev` (never the mutated live list)
+        // ensures the next effect with the newer list still sees a difference and rebuilds.
+        val published = app.aduster.ui.log.LedgerCache(
+            rows = app.aduster.ui.log.ledgerOf(prev.filter(onlyBlocked)),
+            entries = prev,
+            filterKey = listOf("", 1, false, false, null, emptyMap<Int, String>(), emptySet<Int>(), 0),
+        )
+        assertTrue(
+            app.aduster.ui.log.shouldRebuildLedger(
+                published.entries,
+                emptyList(),
+                published.filterKey != listOf("", 1, false, false, null, emptyMap<Int, String>(), emptySet<Int>(), 1),
+                onlyBlocked,
+            ),
+        )
+        assertTrue(
+            app.aduster.ui.log.shouldRebuildLedger(
+                published.entries,
+                listOf(dBlocked, b, a),
+                false,
+                onlyBlocked,
+            ),
+        )
     }
 
     /** A Log row says what happened in a word, tones each outcome, and names the page when blocked in one. */

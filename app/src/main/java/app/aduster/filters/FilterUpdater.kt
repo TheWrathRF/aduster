@@ -391,7 +391,7 @@ object FilterUpdater {
         val prev = meta.lists[l.id]?.takeIf { it.url == l.url }
         return when (check) {
             Check.MISSING -> missing
-            Check.STALE -> missing || prev == null || now - prev.checkedAt >= RECHECK_MS
+            Check.STALE -> missing || prev == null || prev.checkedAt > now || now - prev.checkedAt >= RECHECK_MS
             Check.ALL -> true
         }
     }
@@ -1306,8 +1306,12 @@ object FilterUpdater {
      * too long ago, a patch that does not apply or whose result fails the list's checksum, a
      * result that looks wrong (the shrink guard's measure), or a network error.
      */
+    /** True when the last full download is too old or recorded in the future (clock rollback). */
+    internal fun fullRefreshDue(fullAt: Long, now: Long): Boolean =
+        fullAt > now || now - fullAt > FULL_EVERY_MS
+
     private suspend fun patched(limits: Limits, url: String, raw: File, prev: ListMeta, now: Long): Fetch? {
-        if (now - prev.fullAt > FULL_EVERY_MS) return null
+        if (fullRefreshDue(prev.fullAt, now)) return null
         val head = raw.inputStream().use { it.readNBytes(4096) }.decodeToString()
         var path = DiffUpdates.diffPath(head) ?: return null
         if ((DiffUpdates.dueAt(path) ?: return null) > now) return Fetch.NotModified(patched = true)

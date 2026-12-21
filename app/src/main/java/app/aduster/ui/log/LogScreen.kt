@@ -39,6 +39,7 @@ import androidx.compose.material3.SnackbarResult
 import androidx.compose.material3.Text
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -181,30 +182,44 @@ fun LogScreen(vm: MainViewModel, open: (Sub) -> Unit = {}) {
     // The ledger is rebuilt at every poll over up to 10,000 entries: off the main thread. Null
     // until the first one is ready (no "Nothing logged yet" flash). Skip full rebuilds when only
     // new non-matching tail entries arrived under unchanged filter criteria.
-    var rows by remember { mutableStateOf<List<LogLine>?>(null) }
-    var lastEntries by remember { mutableStateOf<List<LogItem>?>(null) }
-    var lastFilterKey by remember { mutableStateOf<List<Any?>?>(null) }
+    var ledger by remember { mutableStateOf(LedgerCache()) }
     val logRead by vm.logRead.collectAsStateWithLifecycle()
-    LaunchedEffect(entries, query, activeKind, inBrowsers, pages, app, labels, browsers, logRead) {
+    val clearVersion by vm.logClearVersion.collectAsStateWithLifecycle()
+    var lastClearVersion by rememberSaveable { mutableIntStateOf(clearVersion) }
+    LaunchedEffect(entries, query, activeKind, inBrowsers, pages, app, labels, browsers, logRead, clearVersion) {
+        // Capture immutable snapshots for this effect invocation so a suspend/resume across a
+        // state change never publishes old rows against a newer `entries` list.
+        val snapEntries = entries
+        val snapQuery = query
+        val snapKind = activeKind
+        val snapInBrowsers = inBrowsers
+        val snapPages = pages
+        val snapApp = app
+        val snapLabels = labels
+        val snapBrowsers = browsers
+        val snapLogRead = logRead
+        val snapClearVersion = clearVersion
         // Not read from the core yet: an empty log is not "Nothing logged yet".
-        if (entries.isEmpty() && !logRead) return@LaunchedEffect
-        val filterKey = listOf(query, activeKind, inBrowsers, pages, app, labels, browsers)
-        val prev = lastEntries
-        val rebuild = shouldRebuildLedger(prev, entries, lastFilterKey != filterKey || rows == null) { e ->
-            logMatches(e, activeKind, inBrowsers, pages, app, query, browsers) { uid -> appName(labels, uid) }
+        if (snapEntries.isEmpty() && !snapLogRead) return@LaunchedEffect
+        val filterKey = listOf(snapQuery, snapKind, snapInBrowsers, snapPages, snapApp, snapLabels, snapBrowsers, snapClearVersion)
+        val cur = ledger
+        val cleared = cur.filterKey != null && cur.filterKey.lastOrNull() != snapClearVersion
+        if (cleared) {
+            ledger = LedgerCache()
+        }
+        val rebuild = cleared || shouldRebuildLedger(cur.entries, snapEntries, cur.filterKey != filterKey || cur.rows == null) { e ->
+            logMatches(e, snapKind, snapInBrowsers, snapPages, snapApp, snapQuery, snapBrowsers) { uid -> appName(snapLabels, uid) }
         }
         if (!rebuild) {
-            lastEntries = entries
-            lastFilterKey = filterKey
+            ledger = cur.copy(entries = snapEntries, filterKey = filterKey)
             return@LaunchedEffect
         }
         val built = withContext(Dispatchers.Default) {
-            ledgerOf(entries.filter { logMatches(it, activeKind, inBrowsers, pages, app, query, browsers) { uid -> appName(labels, uid) } })
+            ledgerOf(snapEntries.filter { logMatches(it, snapKind, snapInBrowsers, snapPages, snapApp, snapQuery, snapBrowsers) { uid -> appName(snapLabels, uid) } })
         }
-        rows = built
-        lastEntries = entries
-        lastFilterKey = filterKey
+        ledger = LedgerCache(rows = built, entries = snapEntries, filterKey = filterKey)
     }
+    val rows = ledger.rows
     val lines = rows.orEmpty()
 
     // New rows: at the top of the list they slide in; further down the list stays put and the
@@ -217,13 +232,20 @@ fun LogScreen(vm: MainViewModel, open: (Sub) -> Unit = {}) {
     // again and jumped to the top.
     var pinnedTop by rememberSaveable { mutableStateOf(listState.firstVisibleItemIndex == 0 && listState.firstVisibleItemScrollOffset < 24) }
     var seenSeq by rememberSaveable { mutableLongStateOf(0L) }
-    val clearVersion by vm.logClearVersion.collectAsStateWithLifecycle()
-    var lastClearVersion by rememberSaveable { mutableIntStateOf(clearVersion) }
-    val topSeq = topSeqOf(lines)
+    val topSeq = topKeyOf(lines)
+    // Pinned while the user's scroll ends at the top: read during the scroll and once more where
+    // a fling comes to rest (read only while scrolling, a fling ending at the top left it unpinned).
     LaunchedEffect(listState) {
+        var wasScrolling = false
         snapshotFlow { Triple(listState.firstVisibleItemIndex, listState.firstVisibleItemScrollOffset, listState.isScrollInProgress) }
-            .collect { (i, o, scrolling) -> if (scrolling) pinnedTop = i == 0 && o < 24 }
+            .collect { (i, o, scrolling) ->
+                if (scrolling || wasScrolling) pinnedTop = i == 0 && o < 24
+                wasScrolling = scrolling
+            }
     }
+    // "Top" instead of a count of new rows: the entries' numbers start from the boot clock, so
+    // after a reboot older rows can carry higher numbers and any count said "N new" wrongly.
+    val awayFromTop by remember { derivedStateOf { listState.firstVisibleItemIndex > 0 || listState.firstVisibleItemScrollOffset >= 24 } }
     LaunchedEffect(clearVersion) {
         if (clearVersion != lastClearVersion) {
             lastClearVersion = clearVersion
@@ -253,7 +275,6 @@ fun LogScreen(vm: MainViewModel, open: (Sub) -> Unit = {}) {
         }
         lastFilters = key
     }
-    val fresh = if (pinnedTop) 0 else freshRows(lines, seenSeq)
     val extraActive = inBrowsers || pages || app != null
 
     Box(Modifier.fillMaxSize()) {
@@ -291,7 +312,7 @@ fun LogScreen(vm: MainViewModel, open: (Sub) -> Unit = {}) {
             },
         )
         }
-        if (s.logEnabled && (showFilters || extraActive || fresh > 0)) {
+        if (s.logEnabled && (showFilters || extraActive)) {
             FlowRow(
                 Modifier.fillMaxWidth().padding(start = Gutter, end = Gutter, top = 8.dp, bottom = 2.dp),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -310,26 +331,6 @@ fun LogScreen(vm: MainViewModel, open: (Sub) -> Unit = {}) {
                         inBrowsers = false
                         pages = false
                         app = null
-                    }
-                }
-                if (fresh > 0) {
-                    Row(
-                        Modifier
-                            .minimumInteractiveComponentSize()
-                            .clip(RoundedCornerShape(Corners.outer))
-                            .clickable(role = Role.Button) {
-                                scope.launch {
-                                    listState.animateScrollToItem(0)
-                                    pinnedTop = true
-                                    seenSeq = topSeq
-                                }
-                            }
-                            .padding(horizontal = 12.dp, vertical = 6.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Icon(AdIcons.Up, null, tint = p.accent, modifier = Modifier.size(14.dp))
-                        Spacer(Modifier.width(6.dp))
-                        Text("${fmt(fresh)} new", style = Type.bodyStrong.copy(fontSize = Type.small.fontSize), color = p.accent, maxLines = 1)
                     }
                 }
             }
@@ -357,6 +358,7 @@ fun LogScreen(vm: MainViewModel, open: (Sub) -> Unit = {}) {
             }
         } else {
             val today = localDay(System.currentTimeMillis())
+            Box(Modifier.fillMaxSize()) {
             LazyColumn(Modifier.fillMaxSize(), state = listState, contentPadding = PaddingValues(bottom = 16.dp)) {
                 for (r in lines) {
                     when (r) {
@@ -379,6 +381,37 @@ fun LogScreen(vm: MainViewModel, open: (Sub) -> Unit = {}) {
                         }
                     }
                 }
+            }
+            // Scrolled down, a small "Top" over the list takes the user back to the newest rows.
+            if (awayFromTop) {
+                Box(
+                    Modifier
+                        .align(Alignment.TopCenter)
+                        .padding(top = 4.dp)
+                        .minimumInteractiveComponentSize()
+                        .clip(RoundedCornerShape(Corners.outer))
+                        .clickable(role = Role.Button, onClickLabel = "Back to top") {
+                            scope.launch {
+                                listState.animateScrollToItem(0)
+                                pinnedTop = true
+                            }
+                        }
+                        .semantics { contentDescription = "Back to top" },
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Row(
+                        Modifier
+                            .clip(RoundedCornerShape(Corners.outer))
+                            .background(p.surfaceHigh)
+                            .padding(horizontal = 12.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Icon(AdIcons.Up, null, tint = p.accent, modifier = Modifier.size(14.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("Top", style = Type.bodyStrong.copy(fontSize = Type.small.fontSize), color = p.accent, maxLines = 1)
+                    }
+                }
+            }
             }
         }
     }
@@ -572,6 +605,13 @@ internal val LogItem.connection: Boolean get() = qtype == 0 && action != QueryAc
  * [query] part of the domain or the app's name. Pause and resume markers divide the list whatever
  * the view, but not a search or one app's rows.
  */
+/** Published ledger rows paired with the exact entries and filter key they were built from. */
+internal data class LedgerCache(
+    val rows: List<LogLine>? = null,
+    val entries: List<LogItem>? = null,
+    val filterKey: List<Any?>? = null,
+)
+
 /**
  * True when [ledgerOf] must run again: on first load, filter/label/clear changes, a shrunk or
  * reset list, or when any newly prepended entry (or dropped ring tail) matches the active filter.
@@ -759,12 +799,15 @@ private fun newestTime(l: LogLine): Long = when (l) {
     is LogLine.Day -> 0
 }
 
-/** The newest query/offline entry's sequence in [rows] (ignores negative restart markers). */
-internal fun topSeqOf(rows: List<LogLine>): Long = rows.firstOrNull { it is LogLine.Query || it is LogLine.Offline }?.let { newestSeq(it) } ?: 0L
+/** A row's first entry's sequence (its key, which later entries never change); null for other lines. */
+private fun firstSeq(l: LogLine): Long? = when (l) {
+    is LogLine.Query -> l.oldest.seq
+    is LogLine.Offline -> l.oldest.seq
+    else -> null
+}
 
-/** Rows with an entry newer than [seenSeq]: a lookup of three record types is one new row. */
-internal fun freshRows(rows: List<LogLine>, seenSeq: Long): Int =
-    rows.count { (it is LogLine.Query || it is LogLine.Offline) && newestSeq(it) > seenSeq }
+/** The newest row in [rows] by its first entry: every row up to it is accounted for. */
+internal fun topKeyOf(rows: List<LogLine>): Long = rows.maxOfOrNull { firstSeq(it) ?: Long.MIN_VALUE }?.takeIf { it != Long.MIN_VALUE } ?: 0L
 
 /** The days the Log's [lines] hold, newest first, once each (Log options › Choose day). */
 internal fun logDays(lines: List<LogLine>): List<Long> = lines.filterIsInstance<LogLine.Day>().map { it.day }.distinct()
