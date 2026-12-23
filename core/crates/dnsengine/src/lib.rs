@@ -1605,10 +1605,11 @@ mod tests {
     #[test]
     fn a_record_with_the_old_config_marks_no_second_resume() {
         let s = Shared::new(Config::default());
-        s.set_config(Config { paused_until_ms: now_ms() + 60_000, pause_left_ms: Some(1), ..Config::default() });
+        // Long enough to be marked before it runs out, whatever else this machine is doing.
+        s.set_config(Config { paused_until_ms: now_ms() + 60_000, pause_left_ms: Some(200), ..Config::default() });
         let stale = s.config.load_full();
         while clock::boot_ms() < stale.pause_until_boot {
-            std::thread::yield_now();
+            std::thread::sleep(std::time::Duration::from_millis(5));
         }
         // The config of a new pause comes in; it marks the first one's end and its own start.
         s.set_config(Config { paused_until_ms: u64::MAX, ..Config::default() });
@@ -1643,8 +1644,8 @@ mod tests {
     #[test]
     fn expired_pause_resumes_before_the_next_lookup() {
         let s = Shared::new(Config::default());
-        s.set_config(Config { paused_until_ms: now_ms() + 60_000, pause_left_ms: Some(20), ..Config::default() });
-        std::thread::sleep(std::time::Duration::from_millis(40));
+        s.set_config(Config { paused_until_ms: now_ms() + 60_000, pause_left_ms: Some(200), ..Config::default() });
+        std::thread::sleep(std::time::Duration::from_millis(220));
         s.record("a.test", 1, 10, Action::Upstream, None, 100);
         s.set_config(Config::default());
         let log: Vec<serde_json::Value> = serde_json::from_str(&s.log_json(0, 10)).unwrap();
