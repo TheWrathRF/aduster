@@ -50,6 +50,11 @@ android {
     }
 
     buildTypes {
+        // An app of its own, "Aduster DEV" (its name is in src/debug): it installs beside a release
+        // and keeps its own settings.
+        debug {
+            applicationIdSuffix = ".dev"
+        }
         release {
             isMinifyEnabled = true
             isShrinkResources = true

@@ -210,7 +210,7 @@ cd aduster
 ./gradlew :app:assembleDebug
 ```
 
-Output: `app/build/outputs/apk/debug/app-debug.apk` (uninstall any release build first). Checks:
+Output: `app/build/outputs/apk/debug/app-debug.apk` (installs as Aduster DEV, beside a release). Checks:
 
 ```sh
 (cd core && cargo test --workspace && cargo clippy --workspace --all-targets -- -D warnings)
