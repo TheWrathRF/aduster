@@ -61,7 +61,7 @@
 |---|---|
 | Every app (DNS) | Blocks ad and tracker domains with `0.0.0.0` / `::`, catches CNAME-cloaked trackers, supports plain DNS, DoH and DoT, stops apps from bypassing the filter with their own DNS, and offers an IPv4-only answer mode. |
 | Chromium browsers (Pages) | Filters subresources with AdGuard and uBlock Origin lists, bypasses anti-adblock walls, dismisses cookie banners, and hides empty ad boxes before first paint. Learned fixes are remembered per site and back off automatically if a fix misbehaves. Also covers Custom Tabs opened inside other apps. |
-| Left untouched | Banking, payment, sign-in, government and CAPTCHA sites, local network devices, Firefox, and any app or site you exclude. Sites with bad certificates show the browser's own warning. |
+| Never decrypted | Government domains, the banking, payment, sign-in and CAPTCHA sites on the built-in and AdGuard exclusion lists, any site you add, local network addresses, Firefox, and every app that is not a supported browser. DNS filtering still covers the names they look up, except in apps you exclude. Sites with bad certificates show the browser's own warning. |
 
 <p align="center">
   <picture>
@@ -110,7 +110,9 @@ Uninstall the app normally. If you enabled page filtering, remove its certificat
 
 ## Privacy and architecture
 
-- Android's VPN carries DNS lookups only; all other app traffic goes straight to the network. Browser page filtering runs through a local proxy (`127.0.0.1`) only for browsers that trust Aduster's certificate.
+- Android's VPN carries DNS lookups only. While page filtering is off, all other traffic goes straight to the network.
+- While page filtering is on, Android also offers a proxy that runs on the phone (`127.0.0.1`) to every app you have not excluded. Aduster decrypts connections only from supported browsers that trust its certificate, and relays those of other apps without decrypting them.
+- Sites on the never-decrypt lists stay encrypted in the browser too. Other sites you open there are decrypted and filtered on the phone, including sign-in pages that no list names. You can add any site under Settings › Page filtering › Never decrypted.
 - Every upstream certificate is verified against the Chrome Root Store and Certificate Transparency logs. Aduster generates its page-filtering certificate on your device, and the private key never leaves the app.
 - There is no Aduster server. Beyond the sites you visit, the phone contacts only your chosen DNS server and the filter-list hosts.
 - This repository holds the Android app (Kotlin, Jetpack Compose), DNS engine, rule matcher, and native bridge (Rust in `core/crates/`). The page-filtering engine is private Rust code included in release APKs; `core/crates/proxy` here is an API stub, so building this repo alone produces a complete DNS blocker.
@@ -122,7 +124,7 @@ Aduster is built to stay out of the way of your battery, memory, and network spe
 
 - Native Rust core compiled for 64-bit ARM with runtime LSE atomics (`+outline-atomics`) and 16 KB memory-page alignment.
 - DNS filter lists are compiled once on the phone into a binary hash table and memory-mapped straight into the engine, avoiding startup parsing and keeping background memory low.
-- Only DNS lookups enter Android's local VPN interface; all other app traffic goes straight to the network at full speed.
+- Only DNS lookups enter Android's local VPN interface. While page filtering is off, all other traffic goes straight to the network.
 - Browser pages are rewritten in bounded streaming slices with per-response CSP nonces so empty ad boxes are hidden before first paint without buffering full pages in memory.
 - Encrypted DNS (DoH and DoT) races a fresh socket after 1 second of silence on a dead connection instead of stalling for a 5-second timeout, closes idle connections after 30 seconds, and closes sockets cleanly while the screen is off.
 - Zero wakelocks and zero periodic wake-up timers while idle; filter lists update in one daily system job.
@@ -159,13 +161,13 @@ Google Play's policies prohibit apps that block ads in other apps. Official sign
 <details>
 <summary><strong>Will it affect my banking or payment apps?</strong></summary>
 <br>
-No. Banking, payment, sign-in, government, and CAPTCHA pages are never decrypted, and any app you want completely untouched can be added under <strong>Settings › Excluded apps</strong>.
+Banking and payment apps are never decrypted; they only get DNS filtering, like every other app. An app you want completely untouched can be added under <strong>Settings › Excluded apps</strong>. In the browser, government domains and the banking, payment, and sign-in sites on the exclusion lists are never decrypted. The lists cannot name every site, so if yours is missing, add it under <strong>Settings › Page filtering › Never decrypted</strong>.
 </details>
 
 <details>
 <summary><strong>Does it drain battery or slow down downloads?</strong></summary>
 <br>
-No. Android's local VPN carries DNS lookups only, so file downloads, video streams, and games go straight to the network at full speed. Aduster holds no wakelocks or periodic wake-up timers while idle, and measured 0.36% of battery use with protection always on.
+Android's local VPN carries DNS lookups only, so while page filtering is off, file downloads, video streams, and games go straight to the network. While it is on, browsers and apps that follow the phone's proxy setting connect through Aduster on the phone, which filters pages in supported browsers and relays everything else without decrypting it. Common video and app-download servers are set to skip the proxy. Aduster holds no wakelocks or periodic wake-up timers while idle, and measured 0.36% of battery use with protection always on.
 </details>
 
 <details>
