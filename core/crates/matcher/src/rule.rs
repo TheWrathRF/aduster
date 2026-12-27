@@ -275,9 +275,14 @@ fn parse_pattern(p: &str) -> Option<Pattern> {
         }
         return to_regex(p);
     }
-    // Plain `example.com` / `example.com^` in a domain list: domain and subdomains.
+    // Plain `example.com` / `example.com^` in a domain list: domain and subdomains. No host name
+    // starts with a dash: `-ads.example.com`, with or without the `^`, is the end of one
+    // (`x-ads.example.com`), a pattern.
     let plain = p.strip_suffix('^').unwrap_or(p);
     if is_domain(plain) && plain.contains('.') {
+        if plain.starts_with('-') {
+            return to_regex(&format!("{plain}^"));
+        }
         return Some(Pattern::Suffix(plain.to_string()));
     }
     // `*.example.com` / `*.example.com^`: as a regex it would be unanchored and also match

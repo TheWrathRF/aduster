@@ -84,6 +84,38 @@ fn wildcard_domain_lines_are_subdomains_only() {
     assert!(f.check("b.ads.test").blocked());
 }
 
+/// A line that starts with a dash is the end of a name (`-ads.example.com^` is written for
+/// `x-ads.example.com`): no host starts with one, so read as a domain it matched nothing.
+#[test]
+fn lines_that_start_with_a_dash_match_the_end_of_a_name() {
+    for user in [false, true] {
+        let text = "-ads.example.com^\n-log.example.net\n@@-ok.example.org^";
+        let (lists, user) = if user { ("||example.org^", text) } else { ("||example.org^\n-ads.example.com^\n-log.example.net\n@@-ok.example.org^", "") };
+        let f = filters(&[("l", lists)], user);
+        assert!(f.check("x-ads.example.com").blocked());
+        assert!(f.check("a.x-ads.example.com").blocked());
+        assert!(f.check("x-log.example.net").blocked());
+        for host in [
+            "ads.example.com",
+            "a.example.com",
+            "example.com",
+            "xads.example.com",
+            "x-ads.example.com.au",
+            "b.x-ads.example.community",
+            "x-log.example.network",
+            "x-log.example.net.au",
+        ] {
+            assert!(!f.check(host).blocked(), "{host}");
+        }
+        assert!(f.check("example.org").blocked());
+        assert!(!f.check("x-ok.example.org").blocked(), "an exception of the same form");
+    }
+    // A `$badfilter` of the line still cancels it.
+    let f = filters(&[("l", "-ads.example.com^\n-ads.example.com^$badfilter")], "");
+    assert!(!f.check("x-ads.example.com").blocked());
+    assert!(validate("-ads.example.com^").is_empty(), "accepted in My rules");
+}
+
 /// A regex too large to build (a list added by URL, a broken list, My rules) is left out on its
 /// own: the rest of its table still loads and blocks.
 #[test]
