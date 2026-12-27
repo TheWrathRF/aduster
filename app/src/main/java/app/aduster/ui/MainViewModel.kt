@@ -651,7 +651,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     /** Writes the settings to a user-picked document (off the main thread), marked as ours. */
     suspend fun exportSettings(uri: android.net.Uri): Boolean = withContext(Dispatchers.IO) {
         val json = SettingsBackup.encode(storedSettings().copy(enabled = false, pausedUntil = 0))
-        runCatching { ctx.contentResolver.openOutputStream(uri)?.use { it.write(json.encodeToByteArray()) } != null }.getOrDefault(false)
+        // "wt" empties a file that is there: the default mode may leave the end of a longer one behind.
+        runCatching { ctx.contentResolver.openOutputStream(uri, "wt")?.use { it.write(json.encodeToByteArray()) } != null }.getOrDefault(false)
     }
 
     /**
